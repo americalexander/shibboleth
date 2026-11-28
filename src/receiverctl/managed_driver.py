@@ -108,6 +108,7 @@ class ManagedReceiverDriver:
                 self.transport.close()
             except Exception:
                 logger.exception("error closing transport during shutdown")
+            self.lifecycle.transition_to(ConnectionState.DISCONNECTED)
 
     def _handle_disconnected(self) -> None:
         """DISCONNECTED: Request opening serial port."""

@@ -26,16 +26,14 @@ class AppConfig:
     serial: SerialConfig
     mqtt: MQTTConfig
     backoff: BackoffConfig | None = None
+    log_level: str = "INFO"
 
 
 class ReceiverApplication:
     """High-level receiver application with automatic recovery.
 
-    Manages the full lifecycle including:
-    - Serial port connection with retry
-    - Device initialization and readiness
-    - Automatic recovery from transient failures
-    - MQTT bridging
+    The serial link and the MQTT connection are independent failure domains;
+    each reconnects on its own with exponential backoff.
     """
 
     def __init__(self, config: AppConfig) -> None:
@@ -52,6 +50,7 @@ class ReceiverApplication:
         self.managed_driver = ManagedReceiverDriver(driver, transport, config.backoff)
         self.mqtt = MQTTAdapter(config.mqtt, self.managed_driver.driver, self.state.apply)
         self.state.add_listener(self.mqtt.publish_event)
+        self.lifecycle.add_state_listener(self.mqtt.publish_connection_state)
 
     @property
     def driver(self):
@@ -64,19 +63,12 @@ class ReceiverApplication:
         return self.managed_driver.lifecycle
 
     def start(self) -> None:
-        """Start the application and all background tasks.
-
-        This blocks in the lifecycle recovery loop. Run in a separate thread
-        or use asyncio/event loop in production.
-        """
+        """Start MQTT and the serial lifecycle; both run in background threads."""
         self.mqtt.start()
-        try:
-            self.managed_driver.start()
-        finally:
-            self.mqtt.stop()
+        self.managed_driver.start()
 
     def stop(self) -> None:
-        """Stop all background tasks and clean up resources."""
+        """Stop the serial lifecycle, then MQTT (so the final state is published)."""
         self.managed_driver.stop()
         self.mqtt.stop()
 

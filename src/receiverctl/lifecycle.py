@@ -46,11 +46,22 @@ class BackoffConfig:
     multiplier: float = 2.0
     max_delay: float = 60.0
 
+    def __post_init__(self) -> None:
+        if not self.initial_delay > 0:
+            raise ValueError("initial_delay must be greater than 0")
+        if not self.multiplier >= 1:
+            raise ValueError("multiplier must be at least 1")
+        if not self.max_delay >= self.initial_delay:
+            raise ValueError("max_delay must be at least initial_delay")
+
     def next_delay(self, attempt: int) -> float:
         """Calculate delay for the given attempt (0-indexed)."""
         if attempt < 0:
             return self.initial_delay
-        delay = self.initial_delay * (self.multiplier ** attempt)
+        try:
+            delay = self.initial_delay * (self.multiplier ** attempt)
+        except OverflowError:
+            return self.max_delay
         return min(delay, self.max_delay)
 
 

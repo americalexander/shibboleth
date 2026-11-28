@@ -76,7 +76,10 @@ Exponential Backoff Sequence:
 | `BACKOFF` | Wait before reconnection attempt |
 | `RECONNECT` | Close old connection and retry |
 
-### Configuration
+### Configuration (Python API)
+
+Normally the YAML file described under *Configuration* below is used; the same
+settings can be built in code:
 
 ```python
 from receiverctl.app import AppConfig, ReceiverApplication
@@ -90,7 +93,7 @@ config = AppConfig(
         device="/dev/serial/by-id/usb-...",
         baudrate=57600,
     ),
-    mqtt=MQTTConfig(broker="mqtt.example.com"),
+    mqtt=MQTTConfig(host="mqtt.example.com"),
     backoff=BackoffConfig(
         initial_delay=1.0,
         multiplier=2.0,
@@ -100,8 +103,7 @@ config = AppConfig(
 
 app = ReceiverApplication(config)
 
-# Start application (blocks in recovery loop)
-# In production, run in a separate thread or use supervisor/systemd
+# Non-blocking: serial lifecycle and MQTT run in background threads
 app.start()
 ```
 
@@ -270,26 +272,68 @@ must not be connected directly to true RS-232 voltage levels.
 
 ## Configuration
 
-A future application configuration can select exactly one receiver:
+The daemon is configured with a YAML file passed on the command line:
+
+    receiverctl --config /etc/receiverctl.yaml
+
+TX-SR706:
 
     receiver:
       type: tx_sr706
+      serial:
+        device: /dev/serial/by-id/usb-...
+        baudrate: 9600            # optional (default 9600)
+      reconnect:                  # optional serial backoff
+        initial_delay: 1
+        multiplier: 2
+        max_delay: 60
 
-    serial:
-      device: /dev/serial/by-id/usb-...
-      baudrate: 9600
+    mqtt:
+      host: mqtt.example
+      port: 1883
+      username: receiverctl
+      password: "..."             # quote it; restrict file mode (chmod 600)
+      base_topic: receiver
+      reconnect_min_delay: 1
+      reconnect_max_delay: 60
 
-or:
+    logging:
+      level: INFO
+
+SR-H1000:
 
     receiver:
       type: sr_h1000
+      serial:
+        device: /dev/serial/by-id/usb-...
+        baudrate: 57600           # optional (default 57600)
 
-    serial:
-      device: /dev/serial/by-id/usb-...
-      baudrate: 57600
+    mqtt:
+      host: mqtt.example
 
-The driver can also supply its protocol-default serial profile so that the
-baud rate need not be duplicated in ordinary configurations.
+Unknown keys are rejected, so a typo fails at startup instead of silently using
+a default. Invalid configuration exits with status 2.
+
+### MQTT behaviour
+
+- **Commands** are published to `<base>/<zone>/<field>/set` and
+  `<base>/sources/<source>/<field>/set`. Payloads are validated (booleans:
+  `on/off/true/false/1/0`; finite numbers; short alphanumeric source tokens).
+  Retained `/set` messages are ignored so a stale command is never replayed.
+- **Errors**: any rejected or failed command is published (non-retained) to
+  `<base>/errors` as `{"topic": "<base>/main/volume/set", "error": "..."}`.
+  Out-of-range messages come from the driver, and commands sent while the
+  receiver is disconnected are rejected with `receiver is not connected`.
+- **State** is published retained to `.../state` topics using plain values
+  (`on`, not `PowerState.ON`).
+- **`<base>/connection`** (retained) carries the serial lifecycle state;
+  anything other than `operational` means the retained values are last-known.
+- **`<base>/availability`** is `online` while the daemon is connected to the
+  broker; the broker publishes `offline` via last-will if it dies.
+- **Broker recovery**: the daemon starts even if the broker is down, retries
+  with exponential backoff (`reconnect_min_delay`..`reconnect_max_delay`),
+  keeps retrying on authentication failure (logged), and after every
+  reconnect resubscribes and republishes a full state snapshot.
 
 ## Design principle
 
@@ -368,29 +412,6 @@ for the SSP serial interface.
 
 Use a real RS-232 interface or a USB-to-RS-232 adapter. A Raspberry Pi UART
 must not be connected directly to true RS-232 voltage levels.
-
-## Configuration
-
-A future application configuration can select exactly one receiver:
-
-    receiver:
-      type: tx_sr706
-
-    serial:
-      device: /dev/serial/by-id/usb-...
-      baudrate: 9600
-
-or:
-
-    receiver:
-      type: sr_h1000
-
-    serial:
-      device: /dev/serial/by-id/usb-...
-      baudrate: 57600
-
-The driver can also supply its protocol-default serial profile so that the
-baud rate need not be duplicated in ordinary configurations.
 
 ## Design principle
 
