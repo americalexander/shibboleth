@@ -58,7 +58,11 @@ class SourceCapabilities:
 
 @dataclass
 class ZoneState:
-    """Last device-confirmed state for one logical zone."""
+    """Last device-confirmed state for one logical zone.
+    
+    When connected=False or ready=False, all field values should be treated
+    as "last known" rather than current confirmed state.
+    """
 
     power: PowerState = PowerState.UNKNOWN
     mute: MuteState = MuteState.UNKNOWN
@@ -72,7 +76,11 @@ class ZoneState:
 
 @dataclass
 class SourceState:
-    """Last device-confirmed state for one physical source."""
+    """Last device-confirmed state for one physical source.
+    
+    When the parent receiver's connected=False or ready=False, all field
+    values should be treated as "last known" rather than current confirmed state.
+    """
 
     power: PowerState = PowerState.UNKNOWN
     mute: MuteState = MuteState.UNKNOWN
@@ -83,11 +91,24 @@ class SourceState:
 
 @dataclass
 class ReceiverState:
-    """Device state plus connection status.
+    """Device state plus connection and readiness status.
+
+    Connection and readiness semantics:
+    - connected=False: serial connection is lost; zone/source state values
+      are "last known" and should not be treated as confirmed.
+    - ready=False: device is not yet initialized or is offline; zone/source
+      state values are "last known".
+    - Both connected=True and ready=True: zone/source values are current
+      device-confirmed state.
 
     `desired` state is intentionally not stored here. Desired state belongs
     to the command/request layer. This object represents observations made
     by the receiver.
+    
+    State convergence happens through:
+    1. Command acknowledgements (confirmed in CommandResult)
+    2. Query responses
+    3. Unsolicited device updates (ISCP/SSP frames)
     """
 
     connected: bool = False
@@ -111,10 +132,20 @@ class ReceiverCapabilities:
 class CommandResult:
     """Result of a driver command.
 
-    `state_changed` is only an indication that a device response or event
-    confirms a change; it is not an optimistic echo of the request.
+    Semantics:
+    - accepted: command was successfully transmitted to the device
+    - confirmed: device supplied a successful response/acknowledgement
+    - state_changed: a device response or unsolicited update confirms a state change
+    
+    When accepted=True but confirmed=False, the state has not yet been updated
+    from the device. The state model will converge through unsolicited device
+    updates (ISCP/SSP frames).
+    
+    When the connection drops (connected=False), all state values become
+    "last known" until connection is restored and state is re-confirmed.
     """
 
     accepted: bool
     message: str = ""
+    confirmed: bool = False
     state_changed: bool = False

@@ -72,7 +72,7 @@ class SRH1000Driver(BaseReceiverDriver):
     def stop(self) -> None:
         self.link.stop()
         self._module_ready.clear()
-        self._set_connected(False)
+        self._invalidate_state()
 
     def _request(self, opcode: int, params: bytes = b"", *, response_opcode: int | None = None) -> bytes:
         payload = struct.pack(">H", opcode) + params
@@ -120,7 +120,12 @@ class SRH1000Driver(BaseReceiverDriver):
         response = self._request(0x0008, bytes([mode]), response_opcode=0x2008)
         self._check_set_response(response, 0x2008)
         self._set_source_field(source, "power", PowerState.ON if on else PowerState.OFF)
-        return CommandResult(True, "source power command accepted", True)
+        return CommandResult(
+            accepted=True,
+            message="source power command accepted and confirmed",
+            confirmed=True,
+            state_changed=True
+        )
 
     def set_source_mute(self, source: str, muted: bool) -> CommandResult:
         self._require_sirius(source)
@@ -129,7 +134,12 @@ class SRH1000Driver(BaseReceiverDriver):
         self._set_source_field(
             source, "mute", MuteState.MUTED if muted else MuteState.UNMUTED
         )
-        return CommandResult(True, "source mute command accepted", True)
+        return CommandResult(
+            accepted=True,
+            message="source mute command accepted and confirmed",
+            confirmed=True,
+            state_changed=True
+        )
 
     def set_source_volume(self, source: str, value: float) -> CommandResult:
         self._require_sirius(source)
@@ -138,7 +148,12 @@ class SRH1000Driver(BaseReceiverDriver):
         response = self._request(0x0002, struct.pack(">b", int(value)), response_opcode=0x2002)
         self._check_set_response(response, 0x2002)
         self._set_source_field(source, "volume", value)
-        return CommandResult(True, "source gain command accepted", True)
+        return CommandResult(
+            accepted=True,
+            message="source gain command accepted and confirmed",
+            confirmed=True,
+            state_changed=True
+        )
 
     def set_source_channel(self, source: str, channel: int) -> CommandResult:
         self._require_sirius(source)
@@ -147,7 +162,12 @@ class SRH1000Driver(BaseReceiverDriver):
         response = self._request(0x000A, bytes([channel, 0]), response_opcode=0x200A)
         self._check_set_response(response, 0x200A)
         self._set_source_field(source, "channel", channel)
-        return CommandResult(True, "source channel command accepted", True)
+        return CommandResult(
+            accepted=True,
+            message="source channel command accepted and confirmed",
+            confirmed=True,
+            state_changed=True
+        )
 
     def query_all(self) -> None:
         for opcode, expected, field in (

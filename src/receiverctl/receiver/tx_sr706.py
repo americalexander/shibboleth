@@ -70,7 +70,7 @@ class TXSR706Driver(BaseReceiverDriver):
 
     def stop(self) -> None:
         self.protocol.stop()
-        self._set_connected(False)
+        self._invalidate_state()
 
     def _command(self, command: str, parameter: str) -> CommandResult:
         # The TX-SR706 normally echoes direct set values in its status
@@ -78,11 +78,16 @@ class TXSR706Driver(BaseReceiverDriver):
         # same-command notification from being consumed while the command is
         # outstanding.  Commands whose response is not necessarily an echo
         # can use ISCPProtocol.transact() without this constraint.
+        # 
+        # When the device echoes the command back, we can confirm the state
+        # was accepted and applied. Unsolicited updates will further confirm
+        # state convergence.
         message = self.protocol.transact(command, parameter, expected_parameter=parameter)
         self.apply_message(message)
         return CommandResult(
             accepted=True,
             message=f"{command}{parameter}",
+            confirmed=True,
             state_changed=True,
         )
 

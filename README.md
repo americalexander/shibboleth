@@ -12,6 +12,12 @@ This release hardens the shared SSP/ISCP transaction layer:
 
 The ISCP protocol has no transaction identifier, so a same-command unsolicited status that is otherwise identical to a solicited response remains fundamentally ambiguous; callers should use `expected_parameter` where the receiver semantics permit it.
 
+**Device-confirmed state model:**
+- `CommandResult` now explicitly distinguishes `accepted` (transmitted) from `confirmed` (device acknowledged).
+- State values are marked as "device-confirmed" only when `connected=True` and `ready=True`.
+- When the serial connection drops, `_invalidate_state()` marks all zone/source state as "last known" rather than current-confirmed.
+- Drivers no longer perform optimistic state updates; state converges through unsolicited device updates (ISCP/SSP frames) and query responses.
+
 # Receiver Serial Controller
 
 A protocol-independent Python controller for RS-232 audio receivers.
@@ -29,7 +35,157 @@ The architectural rule is:
 MQTT and the normalized receiver state model do not contain SSP or ISCP
 syntax.
 
+## State Model: Device-Confirmed vs. Last-Known
+
+The receiver maintains a clear distinction between *device-confirmed* and *last-known* state:
+
+**Device-confirmed** (authoritative):
+- When `receiver.state.connected == True` and `receiver.state.ready == True`
+- Zone and source field values reflect the device's actual current state
+- Safe for UI display, automation, and control logic
+
+**Last-known** (cached, not current-confirmed):
+- When `receiver.state.connected == False` or `receiver.state.ready == False`
+- Zone and source field values are retained from the last confirmed update
+- Useful for informing users of "last known" state, but **not** authoritative
+- Stale state is immediately invalidated when connection is lost
+
+### CommandResult Semantics
+
+```python
+@dataclass(frozen=True)
+class CommandResult:
+    accepted: bool      # Command was successfully transmitted to the device
+    confirmed: bool     # Device supplied a successful response/acknowledgement
+    state_changed: bool # State converged via response or unsolicited update
+    message: str        # Human-readable description
+```
+
+Synchronous protocols like SSP set `confirmed=True` immediately after receiving the device's response. Asynchronous protocols like ISCP set `confirmed=True` after the device echoes the command. In both cases, `state_changed=True` means the receiver's state model has been updated with actual device state.
+
+### State Invalidation
+
+When the serial connection fails:
+
+```python
+# In BaseReceiverDriver.stop()
+self._invalidate_state()  # Sets connected=False, ready=False
+                           # Preserves zone/source values as "last known"
+```
+
+Downstream consumers should check `receiver.state.connected` and `receiver.state.ready` before treating state values as authoritative.
+
+### State Convergence
+
+State becomes device-confirmed through three mechanisms:
+
+1. **Command acknowledgements**: Protocol-level confirmation (e.g., set power response)
+2. **Query responses**: Explicit status queries (e.g., GetPower opcode)
+3. **Unsolicited device updates**: Async notifications (ISCP Put events, SSP Put messages)
+
+The ultimate source of truth is always device-originated information.
+
 ## Current implementation status
+
+The project deliberately starts with the contractual layers before adding
+device-specific behavior.
+
+Implemented:
+
+* Generic serial transport contract and pyserial implementation.
+* Device-confirmed state model with explicit connection/readiness semantics.
+* Receiver-driver contract.
+* Protocol contract.
+* ISCP stream parser and command builder, with a continuous reader, serialized
+  request transactions, 50-ms response timeout, and unsolicited notification
+  dispatch.
+* SSP frame builder/parser, specification-correct byte stuffing, checksum,
+  ACK/NACK handling, 100-ms link timeout, up to three retransmissions,
+  duplicate-message suppression, and asynchronous Put-message dispatch.
+* TX-SR706 driver for the common Main and Zone 2 controls:
+  power, mute, volume, source, tuner frequency, preset, and listening mode
+  where the workbook documents those controls for the TX-SR706.
+* SR-H1000 driver for the SSP power, mute, gain, and channel controls for
+  which the SSP specification supplies the required opcodes. The SR-H1000 is
+  modeled as the independent `sirius` source, not as a Main-zone device; the
+  same source can therefore be selected by Main and Zone 2 independently on
+  a receiver such as the TX-SR706.
+
+The MQTT adapter is intentionally kept thin. It maps normalized commands and
+state to MQTT topics; it does not know receiver-specific command strings.
+
+## Shared transaction/event runtime
+
+Both protocol implementations now use the same runtime pattern:
+
+    Serial transport
+          │
+          ▼
+    dedicated reader thread
+          │
+          ├── matching response -> pending transaction
+          │
+          └── asynchronous message -> protocol event sink -> driver -> state/MQTT
+
+The transaction mechanics are shared, but correlation remains protocol-specific:
+SSP uses its sequence number and link ACK/NACK exchange, while ISCP serializes
+requests and correlates status responses by command because the RS-232 protocol
+provides no transaction identifier.
+
+For SSP, the reader also acknowledges valid incoming MSG frames immediately and
+waits for PutModuleReady status=0 before the SR-H1000 driver reports itself ready.
+For ISCP, the reader remains active continuously so unsolicited receiver status
+changes are not lost while no command is outstanding.
+
+## RS-232 profiles
+
+The Onkyo workbook specifies:
+
+    9600 8N1, no flow control
+
+and a three-wire RS-232C connection.
+
+The SSP specification specifies:
+
+    57600 8N1
+
+for the SSP serial interface.
+
+Use a real RS-232 interface or a USB-to-RS-232 adapter. A Raspberry Pi UART
+must not be connected directly to true RS-232 voltage levels.
+
+## Configuration
+
+A future application configuration can select exactly one receiver:
+
+    receiver:
+      type: tx_sr706
+
+    serial:
+      device: /dev/serial/by-id/usb-...
+      baudrate: 9600
+
+or:
+
+    receiver:
+      type: sr_h1000
+
+    serial:
+      device: /dev/serial/by-id/usb-...
+      baudrate: 57600
+
+The driver can also supply its protocol-default serial profile so that the
+baud rate need not be duplicated in ordinary configurations.
+
+## Design principle
+
+Do not force ISCP to imitate SSP.
+
+SSP has a binary link layer with framing, sequence numbers, checksums,
+acknowledgements, and retransmission. ISCP is an ASCII command/status stream
+with questions and unsolicited notifications. The common abstraction is the
+receiver semantic API, not the wire protocol.
+
 
 The project deliberately starts with the contractual layers before adding
 device-specific behavior.
