@@ -2,8 +2,12 @@
 
 This release hardens the shared SSP/ISCP transaction layer:
 
-- SSP pending transactions are correlated by full `(PROTO, MODID, SEQ)` identity.
-- SSP duplicate MSG handling is based on transaction identity and payload rather than a one-second timer. The exact cached ACK is replayed for retransmissions.
+- SSP link acknowledgements are correlated by `(PROTO, MODID, SEQ)`.
+  Protocol responses match `(PROTO, MODID, response opcode)` because the
+  module assigns its own response sequence number.
+- SSP duplicates replay the exact cached ACK without redispatch. Only the
+  latest message per module is retained, allowing sequence reuse after wrap
+  or reset.
 - SSP keeps the 100 ms link ACK deadline separate from a 200 ms higher-level response deadline.
 - ISCP response matching distinguishes `QSTN` notifications from status responses and supports an `expected_parameter` constraint for commands whose responses echo the requested value.
 - ISCP CR/LF is consumed as a single terminator.
@@ -221,8 +225,8 @@ Implemented:
 * TX-SR706 driver with parameter-specific Main and Zone 2 command support
   from the supplied workbook, including queries, relative controls,
   calibration, display/setup operations, tuner presets, and XM metadata.
-* SR-H1000 driver for the SSP power, mute, gain, and channel controls for
-  which the SSP specification supplies the required opcodes. The SR-H1000 is
+* SR-H1000 driver covering SSP consumer controls, channel/category browsing,
+  metadata, time, monitoring, instant replay, and data services. The SR-H1000 is
   modeled as the independent `sirius` source, not as a Main-zone device; the
   same source can therefore be selected by Main and Zone 2 independently on
   a receiver such as the TX-SR706.
@@ -310,6 +314,117 @@ have no documented readable state here, so return `accepted=True`,
 `confirmed=False` after transmission without fabricating cached values.
 An unavailable status leaves the last known value intact.
 
+### SR-H1000 driver API
+
+The consumer API follows SSP v1.07.00. It exposes named methods rather than
+arbitrary opcode submission. `get_*` and `browse_*` return decoded dictionaries;
+setters return `CommandResult`. Binary vectors are returned as hexadecimal
+strings so results and state extras remain JSON-compatible.
+
+| Family | Methods |
+|--------|---------|
+| Basic controls | `set_source_power`, `set_source_mute`, `set_source_volume`, `set_source_channel` (source is `"sirius"`); `get_power_mode`, `set_power_mode`, `get_mute`, `get_gain`, `reset` |
+| Channel/category selection | `tune_channel`, `browse_channel`, `tune_category`, `browse_category`, `get_current_channel` |
+| Browsing and attributes | `get_channel_list`, `get_service_channel`, `get_channel_attributes`, `set_channel_attributes`, `get_category_info`, `get_channel_status_vector`, `get_category_vector`, `get_category_mode`, `set_category_mode` |
+| Metadata and identity | `get_pdt`, `get_pid`, `get_sirius_id`, `get_version` |
+| Audio/antenna settings | `get_tune_params`, `set_tune_params`, `get_antenna_configuration`, `set_antenna_configuration` |
+| Time and monitoring | `get_time_params`, `set_time_params`, `get_time`, `get_feature_monitor`, `set_feature_monitor`, `get_status_monitor`, `set_status_monitor`, `get_status`, `get_activation_status`, `get_signal` |
+| Instant replay | `get_ir_buffer_params`, `set_ir_buffer_params`, `get_ir_pause`, `set_ir_pause`, `seek_ir`, `get_ir_buffer_pdt`, `get_ir_buffer_stats`, `get_ir_fade_params`, `set_ir_fade_params`, `flush_ir_buffer` |
+| Notification beep | `get_beep_profile`, `set_beep_profile`, `beep` |
+| Data services | `get_data_bitrate`, `set_data_bitrate`, `get_data_filter`, `set_data_filter`, `get_data_lsi`, `get_data_membership`, `get_data_status_vector`, `get_data_text` |
+
+**Validation and hardware restrictions**
+
+- Channels: integers 0..223, including the Sirius ID channel 0. Direction:
+  -1 (previous), 0 (direct), +1 (next). Selection includes the category/highest
+  flag and overrides byte required by SSP.
+- Category limits are checked against the queried category mode: normal
+  0..51, restricted 0..11, truncated 0..31.
+- Overrides: bits 1..3 (unsubscribed, locked, skipped). Only
+  `get_channel_status_vector` may also use bit 0 (invalid). Only locked/skipped
+  attributes can be changed; setting all-channel attributes writes persistent
+  receiver settings.
+- Gain is integral dB, not a percentage: Gen2.x -16..+5; Gen3 -76..0.
+  Generation is discovered through `get_version`. Fractional and non-finite
+  values are rejected rather than silently truncated.
+- Power modes: 0 sleep, 1 safe shutdown (Gen3), 2 managed (selected Gen3
+  hardware), 3 full. Power commands allow a 5.5-second response deadline;
+  bulk attributes allow 0.8 seconds, category operations 0.4 seconds.
+  `query_all()` queries power first and sends no unsupported queries in
+  sleep/safe shutdown. No-tune startup is normal, not a recovery error.
+- Tune and replay fades: 0..15 audio frames. Gen2 tune combinations are
+  restricted to `(0, 0, True)` or `(3, even 0..14, False)`.
+- Time offset: -720..720 minutes; DST is a boolean.
+- Feature-monitor bits 0..5 select time, signal, current PDT, all PDT,
+  all PID, and replay stats. Status-monitor bits 0..11 select SSP systems.
+- Replay warning offset: 0..255 seconds; update interval: 1..255 seconds.
+  `seek_ir(offset, marker_type, move_type, paused)` uses signed 16-bit offsets,
+  marker type 0 seconds / 1 songs, move type -1 oldest / 0 relative / +1 live.
+  `get_ir_buffer_pdt(32767)` (live), replay fades/flush, and beep require Gen3.
+  Flush requires playback at live; the receiver reports an error otherwise.
+- Beep profiles require eight `(amplitude, frequency, duration)` bins:
+  amplitude -15..0 in 2-dB steps, frequency 0..255 in 15.625-Hz steps,
+  duration 0..7 in 32-ms steps; mix ratio is 0..5.
+- Data bitrate codes 0..7 select 1200, 2400, 9600, 19200, 38400, 57600,
+  115200, 230400 bps on the **data port**, not the SSP control port.
+  Data filters accept exactly 32 bytes; type 0 PSI / 1 LSI, modification
+  0 overwrite / 1 add / 2 remove. USI: 0..1023; LSI: 0..255.
+  Data-status type 0 PSI / 1 LSI / 2 USI, overrides 0..3.
+
+This is a protocol API, not proof that every optional feature is present in
+the SR-H1000's particular firmware/hardware. Known incompatible generations
+are rejected locally; unsupported hardware, unavailable broadcast data, power
+mode restrictions, and subscription errors raise `SSPCommandError`, preserving
+its numeric `opcode` and `code`. Malformed replies raise
+`ProtocolMessageError`; malformed notifications are logged without killing the
+reader. Serial read/write failures and request timeouts invalidate connection
+state for lifecycle recovery.
+
+Factory provisioning, module-address/SSP-baud changes, I2S configuration,
+personalization, ALC calibration, region programming, RF/debug statistics,
+test operating modes, and tone/noise/impulse/diagnostic tests are deliberately
+excluded from the requested consumer scope. `get_version` is included only
+to identify compatibility. The CategoryInfo response table omits byte 4;
+the decoder follows the listed field order without inventing an undocumented
+padding byte. This layout still needs hardware confirmation.
+
+**Observed state and completion**
+
+Set responses containing only an error code never write the requested value
+into state. Readable setters perform a Get readback and store the returned
+value. A readback failure is raised explicitly, not disguised as a successful
+state update. `beep` and all-channel attribute writes have no invented state.
+
+Tune replies contain actual channel information and confirm tune execution;
+they do **not** prove that audio is available. `extras["tune_completed"]`
+becomes true from tune-complete status. A completion notification arriving
+before the tune response is preserved. `extras["channel_valid"]` becomes false
+on reset, sleep, no-tune status, or GCI/program-guide updates; the channel
+number remains last-known. Check this flag as well as connection/readiness.
+
+All seven Put messages are handled: ready, PDT, PID, time, status, signal, and
+replay statistics. Channel data is kept under `extras["channels"]`, indexed by
+decimal channel strings. Browsing or updates for other channels do not change
+the tuned channel or its metadata. Empty/clear PDT removes obsolete text;
+Latin-1 strings are decoded with strict length checks. Buffered metadata is
+returned separately from live channel metadata. Channel caches are discarded
+when invalidated so old channel-map data cannot be republished as fresh.
+
+```python
+driver.set_source_power("sirius", True)
+driver.set_feature_monitor(0x07)  # Time, signal, and current-channel PDT
+driver.set_status_monitor(0x0FFF)
+driver.tune_channel(42)
+info = driver.browse_channel(42, direction=1)
+driver.set_source_volume("sirius", -12)
+driver.set_ir_pause(True)  # Requires firmware/hardware with instant replay
+driver.seek_ir(offset=-30, paused=False)
+```
+
+These methods do not expand MQTT command routing. Source field/extras events
+use the existing MQTT bridge. Protocol tests use synthetic wire frames;
+physical receiver compatibility has not been verified.
+
 ## Shared transaction/event runtime
 
 Both protocol implementations now use the same runtime pattern:
@@ -324,7 +439,8 @@ Both protocol implementations now use the same runtime pattern:
           └── asynchronous message -> protocol event sink -> driver -> state/MQTT
 
 The transaction mechanics are shared, but correlation remains protocol-specific:
-SSP uses its sequence number and link ACK/NACK exchange, while ISCP serializes
+SSP matches link ACK/NACK by sequence and serialized protocol responses by
+module/opcode (the module owns its response sequence), while ISCP serializes
 requests and correlates status responses by command because the RS-232 protocol
 provides no transaction identifier.
 

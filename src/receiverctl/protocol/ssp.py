@@ -227,6 +227,7 @@ class SSPLink(StreamProtocol):
         proto: int = 0x03,
         modid: int = 0x00,
         event_sink: Callable[[SSPFrame], None] | None = None,
+        error_sink: Callable[[BaseException], None] | None = None,
     ) -> None:
         super().__init__(transport, self._protocol_event)
         self.proto = proto
@@ -238,6 +239,7 @@ class SSPLink(StreamProtocol):
         self._link_pending_registry: TransactionRegistry[tuple[int, int, int, str], SSPFrame] = TransactionRegistry()
         self._parser = SSPStreamParser()
         self._event_sink = event_sink
+        self._error_sink = error_sink
         # Keep the last accepted message for each SSP transaction identity.
         # A retransmission is identified by the complete (PROTO, MODID, SEQ)
         # identity plus an identical payload, not by an arbitrary time window.
@@ -245,6 +247,13 @@ class SSPLink(StreamProtocol):
         # without re-dispatching the message.
         self._recent_incoming: OrderedDict[tuple[int, int, int], tuple[bytes, bytes]] = OrderedDict()
         self._recent_incoming_limit = 256
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._reader is None or not self._reader.is_alive():
+                self._parser = SSPStreamParser()
+                self._recent_incoming.clear()
+            super().start()
 
     def next_seq(self) -> int:
         with self._seq_lock:
@@ -276,20 +285,28 @@ class SSPLink(StreamProtocol):
         with self._tx_lock:
             seq = self.next_seq()
             frame = SSPFrame(self.proto, self.modid, seq, LinkOp.MSG, payload)
-            identity = (self.proto, self.modid, seq)
+            if len(payload) < 2:
+                raise ProtocolMessageError("short SSP command payload")
+            expected = response_opcode
+            if expected is None:
+                expected = struct.unpack(">H", payload[:2])[0] | 0x2000
+            # The module allocates its own response SEQ. Only link ACKs echo
+            # our SEQ; serialized SSP responses match module and opcode.
+            identity = (self.proto, self.modid, expected)
             transaction = self._pending.create(identity)
             try:
                 for attempt in range(self.MAX_RETRANSMISSIONS + 1):
-                    link_transaction = self._link_pending_registry.create((*identity, "link"))
-                    self.transport.write(frame.encode())
+                    link_identity = (self.proto, self.modid, seq, "link")
+                    link_transaction = self._link_pending_registry.create(link_identity)
                     try:
+                        self.transport.write(frame.encode())
                         link_frame = link_transaction.wait(self.ACK_TIMEOUT)
                     except ProtocolTimeout:
                         if attempt >= self.MAX_RETRANSMISSIONS:
                             raise
                         continue
                     finally:
-                        self._link_pending_registry.pop((*identity, "link"))
+                        self._link_pending_registry.pop(link_identity)
 
                     if link_frame.linkop == LinkOp.ACK:
                         break
@@ -333,6 +350,8 @@ class SSPLink(StreamProtocol):
             if frame.proto != self.proto:
                 continue
             if frame.linkop in {LinkOp.ACK, LinkOp.NACKBUSY, LinkOp.NACKSUM, LinkOp.NACK}:
+                if not frame.checksum_valid or frame.payload:
+                    continue
                 # ACK/NACK frames are correlated using the full SSP wire
                 # identity.  A matching SEQ from another module must never
                 # complete our outstanding transaction.
@@ -344,11 +363,9 @@ class SSPLink(StreamProtocol):
                 continue
 
             if not frame.checksum_valid:
-                try:
-                    self.transport.write(
-                        SSPFrame(self.proto, frame.modid, frame.seq, LinkOp.NACKSUM).encode()
-                    )
-                except Exception:
+                if not self._reply(
+                    SSPFrame(self.proto, frame.modid, frame.seq, LinkOp.NACKSUM).encode()
+                ):
                     return
                 continue
 
@@ -361,35 +378,45 @@ class SSPLink(StreamProtocol):
             ).encode()
             previous = self._recent_incoming.get(identity)
             if previous is not None and previous[0] == frame.payload:
-                try:
-                    self.transport.write(previous[1])
-                except Exception:
+                if not self._reply(previous[1]):
                     return
                 self._recent_incoming.move_to_end(identity)
                 continue
 
-            try:
-                self.transport.write(ack_wire)
-            except Exception:
-                # A lost ACK will cause the peer to retransmit; there is no
-                # useful local recovery to perform here.
+            if not self._reply(ack_wire):
                 return
 
             self._recent_incoming[identity] = (frame.payload, ack_wire)
+            for previous_identity in list(self._recent_incoming):
+                if previous_identity[:2] == identity[:2] and previous_identity != identity:
+                    del self._recent_incoming[previous_identity]
             self._recent_incoming.move_to_end(identity)
             while len(self._recent_incoming) > self._recent_incoming_limit:
                 self._recent_incoming.popitem(last=False)
 
             if frame.payload and _is_put(frame.payload):
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
-            elif self._pending.complete(identity, frame):
+            elif len(frame.payload) >= 2 and self._pending.complete(
+                (frame.proto, frame.modid, struct.unpack(">H", frame.payload[:2])[0]), frame
+            ):
                 pass
             else:
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
 
+    def _reply(self, data: bytes) -> bool:
+        try:
+            self.transport.write(data)
+        except Exception as error:
+            self._fail_pending(error)
+            self._emit_event(ProtocolEvent(message=error, raw=error))
+            return False
+        return True
+
     def _protocol_event(self, event: ProtocolEvent) -> None:
         if self._event_sink is not None and isinstance(event.message, SSPFrame):
             self._event_sink(event.message)
+        elif self._error_sink is not None and isinstance(event.message, BaseException):
+            self._error_sink(event.message)
 
     def _fail_pending(self, error: BaseException) -> None:
         self._pending.fail_all(error)

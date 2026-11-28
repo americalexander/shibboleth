@@ -91,9 +91,9 @@ class PendingTransaction(Generic[K, T]):
 class TransactionRegistry(Generic[K, T]):
     """Thread-safe registry for protocol transactions.
 
-    SSP uses the full ``(PROTO, MODID, SEQ)`` wire identity as ``K``.  ISCP
-    has no transaction ID, so its protocol implementation uses a single
-    pending transaction key.
+    SSP uses ``(PROTO, MODID, SEQ)`` for link acknowledgements and
+    ``(PROTO, MODID, response opcode)`` for serialized protocol responses.
+    ISCP has no transaction ID and uses a single pending transaction key.
     """
 
     def __init__(self) -> None:

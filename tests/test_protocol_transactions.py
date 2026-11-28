@@ -119,6 +119,109 @@ def test_ssp_transaction_retries_after_timeout():
         link.stop()
 
 
+def test_ssp_response_has_independent_module_sequence():
+    def on_write(data, transport):
+        from receiverctl.protocol.ssp import parse_frame
+        frame = parse_frame(data)
+        if frame.linkop == LinkOp.MSG:
+            transport.inject(SSPFrame(3, frame.modid, frame.seq, LinkOp.ACK).encode())
+            transport.inject(SSPFrame(3, frame.modid, 99, LinkOp.MSG,
+                                      b"\x20\x02\x00\x00").encode())
+
+    link = SSPLink(FakeTransport(on_write))
+    link.start()
+    try:
+        assert link.transact(b"\x00\x02\x00") == b"\x20\x02\x00\x00"
+    finally:
+        link.stop()
+
+
+def test_ssp_response_after_interleaved_put_uses_opcode_and_not_sequence():
+    events = []
+
+    def on_write(data, transport):
+        from receiverctl.protocol.ssp import parse_frame
+        frame = parse_frame(data)
+        if frame.linkop == LinkOp.MSG:
+            transport.inject(SSPFrame(3, 0, frame.seq, LinkOp.ACK).encode())
+            transport.inject(SSPFrame(3, 0, 10, LinkOp.MSG, b"\x80\x05\x01\x02\x03").encode())
+            transport.inject(SSPFrame(3, 0, 11, LinkOp.MSG, b"\x60\x03\x00\x00\x01").encode())
+
+    link = SSPLink(FakeTransport(on_write), event_sink=events.append)
+    link.start()
+    try:
+        assert link.transact(b"\x40\x03") == b"\x60\x03\x00\x00\x01"
+        assert [event.payload for event in events] == [b"\x80\x05\x01\x02\x03"]
+    finally:
+        link.stop()
+
+
+def test_ssp_sequence_wrap_does_not_suppress_identical_new_notification():
+    events = []
+    transport = FakeTransport()
+    transport.open()
+    link = SSPLink(transport, event_sink=events.append)
+    first = SSPFrame(3, 0, 1, LinkOp.MSG, b"\x80\x05\x01\x02\x03")
+    next_frame = SSPFrame(3, 0, 2, LinkOp.MSG, b"\x80\x05\x00\x00\x00")
+    link._feed(first.encode())
+    link._feed(next_frame.encode())
+    link._feed(first.encode())
+    assert len(events) == 3
+
+
+def test_ssp_serial_read_failure_reaches_driver_state():
+    from receiverctl.receiver.sr_h1000 import SRH1000Driver
+
+    class BrokenTransport(FakeTransport):
+        def read(self, size=1):
+            raise OSError("USB disappeared")
+
+    driver = SRH1000Driver(BrokenTransport())
+    driver._set_connected(True, True)
+    driver.link.start()
+    driver.link._reader.join(timeout=1)
+    assert not driver.state.connected and not driver.state.ready
+    driver.stop()
+
+
+def test_ssp_corrupt_ack_does_not_complete_link_transaction():
+    attempts = []
+
+    def on_write(data, transport):
+        from receiverctl.protocol.ssp import parse_frame
+        frame = parse_frame(data)
+        if frame.linkop == LinkOp.MSG:
+            attempts.append(frame.seq)
+            ack = SSPFrame(3, 0, frame.seq, LinkOp.ACK).encode()
+            if len(attempts) == 1:
+                ack = ack[:-1] + bytes([ack[-1] ^ 1])
+                transport.inject(ack)
+            else:
+                transport.inject(ack)
+                transport.inject(SSPFrame(3, 0, 22, LinkOp.MSG, b"\x20\x02\x00\x00").encode())
+
+    link = SSPLink(FakeTransport(on_write))
+    link.start()
+    try:
+        assert link.transact(b"\x00\x02\x00") == b"\x20\x02\x00\x00"
+        assert len(attempts) == 2
+    finally:
+        link.stop()
+
+
+def test_ssp_ack_write_failure_is_reported_not_silenced():
+    errors = []
+    transport = FakeTransport()
+
+    def fail_write(data):
+        raise OSError("USB disappeared")
+
+    transport.write = fail_write
+    link = SSPLink(transport, error_sink=errors.append)
+    link._feed(SSPFrame(3, 0, 77, LinkOp.MSG, b"\x80\x00\x00").encode())
+    assert len(errors) == 1 and isinstance(errors[0], OSError)
+
+
 def test_iscp_transaction_dispatches_unrelated_notification():
     events = []
 
@@ -197,6 +300,8 @@ def test_sr_h1000_waits_for_module_ready_and_handles_command_response():
             return
         if frame.payload[:2] == b"\x00\x08":
             response_payload = b"\x20\x08\x00\x00"
+        elif frame.payload[:2] == b"\x40\x07":
+            response_payload = b"\x60\x07\x00\x00\x03"
         else:
             response_payload = b"\x20\x02\x00\x00"
         transport.inject(SSPFrame(0x03, frame.modid, frame.seq, LinkOp.ACK).encode())
