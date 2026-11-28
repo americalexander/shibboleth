@@ -1,0 +1,239 @@
+"""Managed driver with automatic lifecycle recovery.
+
+Wraps a receiver driver with connection state machine and automatic recovery,
+providing resilience to transient failures.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import TYPE_CHECKING
+
+from .contracts import SerialTransport
+from .lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState, LifecycleContext
+
+if TYPE_CHECKING:
+    from .contracts import ReceiverDriver
+
+logger = logging.getLogger(__name__)
+
+
+class ManagedReceiverDriver:
+    """Wraps a ReceiverDriver with automatic connection recovery.
+
+    Manages the full lifecycle:
+    1. Opens serial port (retrying on failure)
+    2. Initializes driver protocol
+    3. Waits for device readiness
+    4. Queries initial state
+    5. Maintains connection
+    6. Auto-recovers on transient failures
+
+    Usage:
+        managed = ManagedReceiverDriver(driver, transport, backoff_config)
+        managed.start()  # Blocks in recovery/connection loop
+        # In another thread, monitor lifecycle:
+        lifecycle.add_state_listener(on_state_change)
+    """
+
+    def __init__(
+        self,
+        driver: ReceiverDriver,
+        transport: SerialTransport,
+        backoff_config: BackoffConfig | None = None,
+    ) -> None:
+        self.driver = driver
+        self.transport = transport
+        self.lifecycle = ConnectionLifecycle(backoff_config=backoff_config)
+        self._runner_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the lifecycle runner in a background thread."""
+        if self._runner_thread is not None:
+            raise RuntimeError("lifecycle already running")
+
+        self._runner_thread = threading.Thread(
+            target=self._run_lifecycle,
+            name="receiver-lifecycle",
+            daemon=False,
+        )
+        self._runner_thread.start()
+
+    def stop(self) -> None:
+        """Stop the lifecycle and wait for clean shutdown."""
+        self.lifecycle.request_stop()
+        if self._runner_thread is not None:
+            self._runner_thread.join(timeout=5.0)
+            self._runner_thread = None
+
+    def _run_lifecycle(self) -> None:
+        """Main lifecycle loop (runs in background thread)."""
+        try:
+            self.lifecycle.transition_to(ConnectionState.DISCONNECTED)
+
+            while not self.lifecycle.should_stop():
+                state = self.lifecycle.state
+
+                if state == ConnectionState.DISCONNECTED:
+                    self._handle_disconnected()
+                elif state == ConnectionState.OPENING_SERIAL:
+                    self._handle_opening_serial()
+                elif state == ConnectionState.PROTOCOL_INIT:
+                    self._handle_protocol_init()
+                elif state == ConnectionState.WAITING_READY:
+                    self._handle_waiting_ready()
+                elif state == ConnectionState.QUERY_STATE:
+                    self._handle_query_state()
+                elif state == ConnectionState.OPERATIONAL:
+                    self._handle_operational()
+                elif state == ConnectionState.BACKOFF:
+                    self._handle_backoff()
+                elif state == ConnectionState.RECONNECT:
+                    self._handle_reconnect()
+                else:
+                    logger.warning(f"unhandled state: {state}")
+                    time.sleep(0.1)
+
+        except Exception:
+            logger.exception("fatal error in lifecycle loop")
+        finally:
+            logger.info("lifecycle loop exiting")
+            try:
+                self.driver.stop()
+            except Exception:
+                logger.exception("error stopping driver during shutdown")
+            try:
+                self.transport.close()
+            except Exception:
+                logger.exception("error closing transport during shutdown")
+
+    def _handle_disconnected(self) -> None:
+        """DISCONNECTED: Request opening serial port."""
+        logger.info("starting connection sequence")
+        self.lifecycle.transition_to(ConnectionState.OPENING_SERIAL)
+
+    def _handle_opening_serial(self) -> None:
+        """OPENING_SERIAL: Attempt to open the serial port."""
+        with LifecycleContext(self.lifecycle, "open_serial") as ctx:
+            if self.transport.is_open:
+                logger.info("serial port already open")
+            else:
+                self.transport.open()
+                if not self.transport.is_open:
+                    raise RuntimeError("transport.open() succeeded but port not open")
+                logger.info("serial port opened")
+            ctx.success()
+        
+        if self.lifecycle.state == ConnectionState.OPENING_SERIAL:
+            # Context succeeded, move to protocol init
+            self.lifecycle.transition_to(ConnectionState.PROTOCOL_INIT)
+
+    def _handle_protocol_init(self) -> None:
+        """PROTOCOL_INIT: Start the driver protocol."""
+        with LifecycleContext(self.lifecycle, "protocol_init") as ctx:
+            self.driver.start()
+            logger.info("driver protocol started")
+            ctx.success()
+        
+        if self.lifecycle.state == ConnectionState.PROTOCOL_INIT:
+            # Context succeeded, move to waiting for ready
+            self.lifecycle.transition_to(ConnectionState.WAITING_READY)
+
+    def _handle_waiting_ready(self) -> None:
+        """WAITING_READY: Wait for device to signal readiness.
+
+        This may be instantaneous (some devices are ready immediately)
+        or may require waiting for specific protocol messages (e.g., SSP
+        PutModuleReady status=0).
+        """
+        # Driver reports readiness via state.ready flag
+        # Poll for a reasonable timeout
+        timeout = 45.0  # Match SR-H1000 READY_TIMEOUT
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            if self.lifecycle.should_stop():
+                return
+
+            state = self.driver.state
+            if state.connected and state.ready:
+                logger.info("device is ready")
+                self.lifecycle.transition_to(ConnectionState.QUERY_STATE)
+                return
+
+            time.sleep(0.1)
+
+        # Timeout
+        error = TimeoutError(f"device did not report ready within {timeout}s")
+        logger.error(f"{error}")
+        self.lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
+
+    def _handle_query_state(self) -> None:
+        """QUERY_STATE: Query initial device state."""
+        with LifecycleContext(self.lifecycle, "query_state") as ctx:
+            self.driver.query_all()
+            logger.info("initial device state queried")
+            ctx.success()
+        
+        if self.lifecycle.state == ConnectionState.QUERY_STATE:
+            # Context succeeded, device is operational
+            self.lifecycle.transition_to(ConnectionState.OPERATIONAL)
+
+    def _handle_operational(self) -> None:
+        """OPERATIONAL: Device is connected and healthy.
+
+        Monitor for connection failures. This is typically where the driver's
+        reader threads are actively monitoring the protocol. If a protocol
+        error or serial I/O failure occurs, the driver will call stop() or
+        _invalidate_state().
+        """
+        # Sleep briefly and check if connection is still good
+        # In a real application, this might integrate with the driver's
+        # heartbeat or implement application-level keep-alives
+        for _ in range(10):  # 1 second total (100ms * 10)
+            if self.lifecycle.should_stop():
+                return
+
+            state = self.driver.state
+            if not state.connected or not state.ready:
+                logger.warning("connection lost (connected or ready flag cleared)")
+                self.lifecycle.transition_to(
+                    ConnectionState.BACKOFF,
+                    error=RuntimeError("driver lost connection"),
+                )
+                return
+
+            time.sleep(0.1)
+
+    def _handle_backoff(self) -> None:
+        """BACKOFF: Wait before attempting reconnection."""
+        delay = self.lifecycle.get_backoff_delay()
+        attempt = self.lifecycle.attempt
+        logger.info(f"backing off before reconnection (attempt {attempt}, delay {delay}s)")
+
+        # Sleep in small increments so we can respond to stop() quickly
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if self.lifecycle.should_stop():
+                return
+            time.sleep(min(0.1, deadline - time.monotonic()))
+
+        self.lifecycle.transition_to(ConnectionState.RECONNECT)
+
+    def _handle_reconnect(self) -> None:
+        """RECONNECT: Close old connection and attempt a new one."""
+        try:
+            self.driver.stop()
+        except Exception:
+            logger.exception("error stopping driver during reconnect")
+
+        try:
+            self.transport.close()
+        except Exception:
+            logger.exception("error closing transport during reconnect")
+
+        # Clear state invalidation so we don't retain stale values
+        logger.info("attempting reconnection")
+        self.lifecycle.transition_to(ConnectionState.OPENING_SERIAL)

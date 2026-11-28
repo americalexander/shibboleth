@@ -1,0 +1,211 @@
+"""Production lifecycle and recovery management.
+
+Provides automatic reconnection with exponential backoff when the serial
+connection fails. The state machine handles:
+
+- Serial port unavailability (USB removed, adapter reset, device offline)
+- Receiver power cycles
+- Protocol initialization failures
+- Automatic re-queries when connection is restored
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable
+
+logger = logging.getLogger(__name__)
+
+
+class ConnectionState(str, Enum):
+    """State in the connection lifecycle."""
+
+    DISCONNECTED = "disconnected"
+    OPENING_SERIAL = "opening_serial"
+    PROTOCOL_INIT = "protocol_init"
+    WAITING_READY = "waiting_ready"
+    QUERY_STATE = "query_state"
+    OPERATIONAL = "operational"
+    BACKOFF = "backoff"
+    RECONNECT = "reconnect"
+
+
+@dataclass(frozen=True)
+class BackoffConfig:
+    """Exponential backoff configuration.
+
+    Backoff sequence: 1s, 2s, 4s, 8s, 16s, 30s, 60s, 60s, ...
+    with optional maximum retry interval.
+    """
+
+    initial_delay: float = 1.0
+    multiplier: float = 2.0
+    max_delay: float = 60.0
+
+    def next_delay(self, attempt: int) -> float:
+        """Calculate delay for the given attempt (0-indexed)."""
+        if attempt < 0:
+            return self.initial_delay
+        delay = self.initial_delay * (self.multiplier ** attempt)
+        return min(delay, self.max_delay)
+
+
+class ConnectionLifecycle:
+    """Manages connection state machine and automatic recovery.
+
+    Transitions:
+      DISCONNECTED
+        ↓
+      OPENING_SERIAL (attempt to open serial port)
+        ├→ PROTOCOL_INIT (port opened, start driver)
+        │   ├→ WAITING_READY (waiting for device readiness, e.g., SSP PutModuleReady)
+        │   │   ├→ QUERY_STATE (ready, start state query)
+        │   │   │   └→ OPERATIONAL (success, continuous monitoring)
+        │   │   └→ BACKOFF (timeout/failure)
+        │   └→ BACKOFF (init failure)
+        └→ BACKOFF (port open failed)
+            ↓
+      RECONNECT (wait exponential backoff)
+        └→ OPENING_SERIAL (retry)
+
+    When OPERATIONAL, any protocol error (read timeout, write failure) triggers:
+      OPERATIONAL → BACKOFF → RECONNECT → OPENING_SERIAL → ...
+
+    Consumers can:
+    - Poll state() to check current connection state
+    - Subscribe with add_state_listener() for state change notifications
+    - Set on_error() callback for explicit error handling
+    """
+
+    def __init__(
+        self,
+        backoff_config: BackoffConfig | None = None,
+        event_sink: Callable[[str], None] | None = None,
+    ) -> None:
+        self.backoff_config = backoff_config or BackoffConfig()
+        self.event_sink = event_sink
+        self._state = ConnectionState.DISCONNECTED
+        self._attempt = 0
+        self._last_error: Exception | None = None
+        self._lock = threading.RLock()
+        self._state_listeners: list[Callable[[ConnectionState], None]] = []
+        self._stop_event = threading.Event()
+
+    @property
+    def state(self) -> ConnectionState:
+        """Current connection state."""
+        with self._lock:
+            return self._state
+
+    @property
+    def attempt(self) -> int:
+        """Current reconnection attempt (0-indexed)."""
+        with self._lock:
+            return self._attempt
+
+    @property
+    def last_error(self) -> Exception | None:
+        """Last error that occurred."""
+        with self._lock:
+            return self._last_error
+
+    def add_state_listener(self, callback: Callable[[ConnectionState], None]) -> None:
+        """Subscribe to state change notifications."""
+        with self._lock:
+            self._state_listeners.append(callback)
+
+    def transition_to(self, new_state: ConnectionState, error: Exception | None = None) -> None:
+        """Transition to a new state.
+
+        Args:
+            new_state: Target state
+            error: Optional error that triggered the transition
+        """
+        with self._lock:
+            old_state = self._state
+            self._state = new_state
+            self._last_error = error
+
+            if new_state == ConnectionState.BACKOFF and old_state != ConnectionState.BACKOFF:
+                self._attempt += 1
+
+            if new_state == ConnectionState.OPERATIONAL:
+                self._attempt = 0
+
+            listeners = self._state_listeners.copy()
+
+        logger.info(f"connection state: {old_state} → {new_state}")
+        if error:
+            logger.error(f"  error: {error}")
+
+        for listener in listeners:
+            try:
+                listener(new_state)
+            except Exception as e:
+                logger.exception(f"error in state listener: {e}")
+
+    def get_backoff_delay(self) -> float:
+        """Calculate current backoff delay in seconds."""
+        with self._lock:
+            return self.backoff_config.next_delay(self._attempt - 1)
+
+    def reset_backoff(self) -> None:
+        """Reset attempt counter and backoff delay."""
+        with self._lock:
+            self._attempt = 0
+
+    def should_stop(self) -> bool:
+        """Check if the lifecycle loop should exit."""
+        return self._stop_event.is_set()
+
+    def request_stop(self) -> None:
+        """Signal that the lifecycle loop should exit."""
+        self._stop_event.set()
+
+
+class LifecycleContext:
+    """Context manager for safe lifecycle transitions during operations.
+
+    Automatically handles errors and transitions to BACKOFF state if an
+    exception occurs during an operation.
+
+    Example:
+        with LifecycleContext(lifecycle, "open_serial") as ctx:
+            transport.open()
+            ctx.success()  # Mark as successful
+        # If exception occurs, automatically transitions to BACKOFF
+    """
+
+    def __init__(self, lifecycle: ConnectionLifecycle, operation: str) -> None:
+        self.lifecycle = lifecycle
+        self.operation = operation
+        self._succeeded = False
+
+    def __enter__(self) -> LifecycleContext:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None:
+            logger.error(f"{self.operation} failed: {exc_val}")
+            self.lifecycle.transition_to(
+                ConnectionState.BACKOFF,
+                error=exc_val if isinstance(exc_val, Exception) else None,
+            )
+            return True  # Suppress exception
+
+        if not self._succeeded:
+            logger.error(f"{self.operation} did not confirm success")
+            self.lifecycle.transition_to(
+                ConnectionState.BACKOFF,
+                error=RuntimeError(f"{self.operation} incomplete"),
+            )
+
+        return False
+
+    def success(self) -> None:
+        """Mark the operation as successful."""
+        self._succeeded = True

@@ -1,0 +1,189 @@
+"""Integration tests for connection lifecycle and recovery."""
+
+from __future__ import annotations
+
+import threading
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from receiverctl.lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState
+from receiverctl.managed_driver import ManagedReceiverDriver
+
+
+def test_backoff_config_exponential_sequence():
+    """Verify exponential backoff sequence."""
+    config = BackoffConfig(initial_delay=1.0, multiplier=2.0, max_delay=60.0)
+    
+    assert config.next_delay(0) == 1.0
+    assert config.next_delay(1) == 2.0
+    assert config.next_delay(2) == 4.0
+    assert config.next_delay(3) == 8.0
+    assert config.next_delay(4) == 16.0
+    assert config.next_delay(5) == 32.0  # 1 * 2^5 = 32
+    assert config.next_delay(6) == 60.0  # 1 * 2^6 = 64, capped to 60
+    assert config.next_delay(7) == 60.0  # Caps at max
+
+
+def test_backoff_config_with_custom_max():
+    """Verify custom max delay is respected."""
+    config = BackoffConfig(initial_delay=1.0, multiplier=2.0, max_delay=10.0)
+    
+    assert config.next_delay(3) == 8.0
+    assert config.next_delay(4) == 10.0  # Capped to 10
+    assert config.next_delay(5) == 10.0
+
+
+def test_connection_lifecycle_state_transitions():
+    """Test basic state transitions."""
+    lifecycle = ConnectionLifecycle()
+    
+    assert lifecycle.state == ConnectionState.DISCONNECTED
+    
+    lifecycle.transition_to(ConnectionState.OPENING_SERIAL)
+    assert lifecycle.state == ConnectionState.OPENING_SERIAL
+    
+    lifecycle.transition_to(ConnectionState.PROTOCOL_INIT)
+    assert lifecycle.state == ConnectionState.PROTOCOL_INIT
+
+
+def test_connection_lifecycle_backoff_increments_attempt():
+    """Verify attempt counter increments on backoff transition."""
+    lifecycle = ConnectionLifecycle()
+    
+    assert lifecycle.attempt == 0
+    
+    lifecycle.transition_to(ConnectionState.BACKOFF)
+    assert lifecycle.attempt == 1
+    
+    lifecycle.transition_to(ConnectionState.RECONNECT)
+    lifecycle.transition_to(ConnectionState.BACKOFF)
+    assert lifecycle.attempt == 2
+
+
+def test_connection_lifecycle_operational_resets_attempt():
+    """Verify OPERATIONAL state resets attempt counter."""
+    lifecycle = ConnectionLifecycle()
+    
+    lifecycle.transition_to(ConnectionState.BACKOFF)
+    assert lifecycle.attempt == 1
+    
+    lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    assert lifecycle.attempt == 0
+
+
+def test_connection_lifecycle_state_listeners():
+    """Test state change listener notifications."""
+    lifecycle = ConnectionLifecycle()
+    states_seen = []
+    
+    lifecycle.add_state_listener(lambda state: states_seen.append(state))
+    
+    lifecycle.transition_to(ConnectionState.OPENING_SERIAL)
+    lifecycle.transition_to(ConnectionState.PROTOCOL_INIT)
+    
+    assert states_seen == [ConnectionState.OPENING_SERIAL, ConnectionState.PROTOCOL_INIT]
+
+
+def test_connection_lifecycle_error_tracking():
+    """Test that errors are tracked."""
+    lifecycle = ConnectionLifecycle()
+    
+    assert lifecycle.last_error is None
+    
+    error = RuntimeError("test error")
+    lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
+    
+    assert lifecycle.last_error is error
+
+
+def test_connection_lifecycle_stop_signal():
+    """Test stop request signal."""
+    lifecycle = ConnectionLifecycle()
+    
+    assert not lifecycle.should_stop()
+    
+    lifecycle.request_stop()
+    assert lifecycle.should_stop()
+
+
+def test_managed_driver_basic_initialization():
+    """Test ManagedReceiverDriver initialization."""
+    mock_driver = MagicMock()
+    mock_transport = MagicMock()
+    
+    managed = ManagedReceiverDriver(mock_driver, mock_transport)
+    
+    assert managed.driver is mock_driver
+    assert managed.transport is mock_transport
+    assert managed.lifecycle.state == ConnectionState.DISCONNECTED
+
+
+def test_managed_driver_lifecycle_integration():
+    """Test that ManagedReceiverDriver integrates lifecycle correctly."""
+    mock_driver = MagicMock()
+    mock_transport = MagicMock()
+    mock_driver.state.connected = False
+    mock_driver.state.ready = False
+    
+    # Track state transitions
+    states = []
+    
+    def track_state(state):
+        states.append(state)
+        # Stop after reaching WAITING_READY to avoid timeout waiting for device
+        if state == ConnectionState.WAITING_READY:
+            managed.lifecycle.request_stop()
+    
+    managed = ManagedReceiverDriver(mock_driver, mock_transport)
+    managed.lifecycle.add_state_listener(track_state)
+    
+    # Run lifecycle in a thread with timeout
+    thread = threading.Thread(target=managed._run_lifecycle, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    
+    # Verify we transitioned through expected states
+    # At minimum, should go from DISCONNECTED through protocol initialization
+    assert ConnectionState.DISCONNECTED in states
+    assert ConnectionState.OPENING_SERIAL in states
+    assert ConnectionState.PROTOCOL_INIT in states
+    assert ConnectionState.WAITING_READY in states
+
+
+def test_lifecycle_context_success():
+    """Test LifecycleContext marks success correctly."""
+    from receiverctl.lifecycle import LifecycleContext
+    
+    lifecycle = ConnectionLifecycle()
+    
+    with LifecycleContext(lifecycle, "test_op") as ctx:
+        ctx.success()
+    
+    assert lifecycle.state == ConnectionState.DISCONNECTED  # No state change without transition
+
+
+def test_lifecycle_context_error_handling():
+    """Test LifecycleContext handles errors and transitions to BACKOFF."""
+    from receiverctl.lifecycle import LifecycleContext
+    
+    lifecycle = ConnectionLifecycle()
+    
+    with LifecycleContext(lifecycle, "test_op"):
+        raise RuntimeError("test error")
+    
+    # Exception should be suppressed and state should be BACKOFF
+    assert lifecycle.state == ConnectionState.BACKOFF
+
+
+def test_lifecycle_context_missing_success_transitions_to_backoff():
+    """Test LifecycleContext transitions to BACKOFF if success not called."""
+    from receiverctl.lifecycle import LifecycleContext
+    
+    lifecycle = ConnectionLifecycle()
+    
+    with LifecycleContext(lifecycle, "test_op"):
+        pass  # Don't call ctx.success()
+    
+    assert lifecycle.state == ConnectionState.BACKOFF

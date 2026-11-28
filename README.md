@@ -18,6 +18,12 @@ The ISCP protocol has no transaction identifier, so a same-command unsolicited s
 - When the serial connection drops, `_invalidate_state()` marks all zone/source state as "last known" rather than current-confirmed.
 - Drivers no longer perform optimistic state updates; state converges through unsolicited device updates (ISCP/SSP frames) and query responses.
 
+**Production lifecycle and recovery:**
+- `ConnectionLifecycle` manages a state machine with explicit states: DISCONNECTED, OPENING_SERIAL, PROTOCOL_INIT, WAITING_READY, QUERY_STATE, OPERATIONAL, BACKOFF, RECONNECT.
+- `ManagedReceiverDriver` wraps drivers with automatic recovery from transient failures (USB disappearance, power cycles, adapter resets).
+- Exponential backoff (1s, 2s, 4s, 8s, 16s, 30s, 60s, ...) with configurable maximum prevents flood-retry on persistent failures.
+- No Python process restart required for recovery.
+
 # Receiver Serial Controller
 
 A protocol-independent Python controller for RS-232 audio receivers.
@@ -34,6 +40,114 @@ The architectural rule is:
 
 MQTT and the normalized receiver state model do not contain SSP or ISCP
 syntax.
+
+## Production Lifecycle and Automatic Recovery
+
+For production deployments, `ReceiverApplication` with `ManagedReceiverDriver` provides automatic connection recovery:
+
+```
+Desired Application Lifecycle:
+  DISCONNECTED → OPENING_SERIAL → PROTOCOL_INIT → WAITING_READY
+      ↑                                               ↓
+      ├← BACKOFF ← RECONNECT ← OPERATIONAL (healthy)
+      └← BACKOFF ← RECONNECT ← OPERATIONAL (error)
+
+Exponential Backoff Sequence:
+  Attempt 1: 1 second
+  Attempt 2: 2 seconds
+  Attempt 3: 4 seconds
+  Attempt 4: 8 seconds
+  Attempt 5: 16 seconds
+  Attempt 6: 32 seconds
+  Attempt 7: 60 seconds (capped)
+  Attempt 8+: 60 seconds (maximum)
+```
+
+### State Machine Details
+
+| State | Purpose |
+|-------|---------|
+| `DISCONNECTED` | Initial state; request serial opening |
+| `OPENING_SERIAL` | Attempt to open serial port (retry on failure) |
+| `PROTOCOL_INIT` | Start driver protocol layer |
+| `WAITING_READY` | Wait for device readiness (e.g., SSP PutModuleReady) |
+| `QUERY_STATE` | Query initial device state |
+| `OPERATIONAL` | Device is healthy; monitor for connection loss |
+| `BACKOFF` | Wait before reconnection attempt |
+| `RECONNECT` | Close old connection and retry |
+
+### Configuration
+
+```python
+from receiverctl.app import AppConfig, ReceiverApplication
+from receiverctl.lifecycle import BackoffConfig
+from receiverctl.transport import SerialConfig
+from receiverctl.mqtt import MQTTConfig
+
+config = AppConfig(
+    receiver_type="sr_h1000",
+    serial=SerialConfig(
+        device="/dev/serial/by-id/usb-...",
+        baudrate=57600,
+    ),
+    mqtt=MQTTConfig(broker="mqtt.example.com"),
+    backoff=BackoffConfig(
+        initial_delay=1.0,
+        multiplier=2.0,
+        max_delay=60.0,  # Cap retry interval at 60 seconds
+    ),
+)
+
+app = ReceiverApplication(config)
+
+# Start application (blocks in recovery loop)
+# In production, run in a separate thread or use supervisor/systemd
+app.start()
+```
+
+### Monitoring Connection State
+
+```python
+def on_state_change(state):
+    print(f"Connection state: {state}")
+    if state == ConnectionState.OPERATIONAL:
+        print("✓ Device is ready")
+    elif state == ConnectionState.BACKOFF:
+        delay = app.lifecycle.get_backoff_delay()
+        print(f"⏳ Retrying in {delay}s")
+
+app.lifecycle.add_state_listener(on_state_change)
+```
+
+### Recovery Scenarios
+
+**USB Serial Disappears:**
+1. Driver reader thread encounters I/O error
+2. Driver calls `_invalidate_state()` (connection lost)
+3. Lifecycle detects `connected=False`, transitions to BACKOFF
+4. Backoff delay elapses
+5. Reconnection attempt opens serial port
+6. Recovers cleanly if device is reconnected
+
+**Receiver Power-Cycled:**
+1. Existing serial connection becomes unresponsive
+2. Protocol timeout or read error triggers driver error
+3. Same recovery sequence as USB disappearance
+4. When device powers back on, reconnection succeeds
+
+**USB Adapter Briefly Resets:**
+1. Serial port briefly unavailable
+2. OPENING_SERIAL state catches the error
+3. Exponential backoff prevents flood-retry
+4. Reconnection succeeds once adapter recovers
+
+**Device Briefly Unresponsive:**
+1. Protocol I/O timeout or no response to query
+2. Driver reports loss of connection
+3. Automatic recovery triggers
+4. Device recovers from temporary glitch
+
+The key advantage: No Python process restart required. The daemon continues running and automatically reconnects when hardware becomes available again.
 
 ## State Model: Device-Confirmed vs. Last-Known
 
