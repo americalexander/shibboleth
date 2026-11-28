@@ -133,7 +133,8 @@ class ISCPProtocol(StreamProtocol):
 
     def send(self, command: str, parameter: str = "") -> None:
         """Send a command without waiting for its status response."""
-        self.transport.write(self.encode(command, parameter))
+        with self._tx_lock:
+            self.transport.write(self.encode(command, parameter))
 
     def transact(
         self,

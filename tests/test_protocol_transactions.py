@@ -154,6 +154,39 @@ def test_tx_sr706_command_updates_state_only_from_response():
         driver.stop()
 
 
+def test_tx_sr706_relative_command_waits_for_actual_status():
+    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+
+    def on_write(data, transport):
+        assert data == b"!1MVLUP\r"
+        transport.inject(b"!1MVL32\x1a")
+
+    transport = FakeTransport(on_write)
+    driver = TXSR706Driver(transport)
+    driver.start()
+    try:
+        result = driver.step_volume("main", "up")
+        assert result.accepted and result.confirmed
+        assert driver.state.zones["main"].volume == 50
+    finally:
+        driver.stop()
+
+
+def test_tx_sr706_action_only_command_does_not_wait_for_echo():
+    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+
+    transport = FakeTransport()
+    driver = TXSR706Driver(transport)
+    driver.start()
+    try:
+        result = driver.setup_operation("menu")
+        assert result.accepted and not result.confirmed
+        assert transport.writes == [b"!1OSDMENU\r"]
+        assert driver.state.zones["main"].extras == {}
+    finally:
+        driver.stop()
+
+
 def test_sr_h1000_waits_for_module_ready_and_handles_command_response():
     from receiverctl.receiver.sr_h1000 import SRH1000Driver
     from receiverctl.protocol.ssp import parse_frame

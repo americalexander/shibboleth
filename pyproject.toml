@@ -11,6 +11,7 @@ dependencies = [
     "pyserial>=3.5",
     "paho-mqtt>=2.1",
     "pyyaml>=6.0.4",
+    "pytest>=9.2.0",
 ]
 
 [project.optional-dependencies]

@@ -6,22 +6,9 @@ The workbook identifies the TX-SR706/TX-SA706 column on Main and Zone 2.
 The driver intentionally exposes the semantic controls first and keeps the
 native ISCP strings here.
 
-Main controls implemented in this first pass:
-* PWR
-* AMT
-* MVL
-* SLI
-* TUN
-* PRS
-* LMD
-
-Zone 2 controls implemented:
-* ZPW
-* ZMT
-* ZVL
-* SLZ
-* TUZ
-* PRZ
+Support is parameter-specific: commands for newer receivers are not exposed.
+XM commands require an XM-equipped model. Action-only operations report
+transmission acceptance; state is populated exclusively from device status.
 
 The workbook documents hexadecimal volume parameters. The driver therefore
 uses a normalized 0..100 percentage-like level for volume and converts it to
@@ -30,6 +17,10 @@ the receiver's documented 00..64 hexadecimal representation.
 
 from __future__ import annotations
 
+import logging
+import re
+
+from ..contracts import SerialTransport
 from ..models import (
     CommandResult,
     MuteState,
@@ -38,8 +29,46 @@ from ..models import (
     ZoneCapabilities,
 )
 from ..protocol.iscp import ISCPMessage, ISCPProtocol
+from ..protocol.base import ProtocolMessageError
 from .base import BaseReceiverDriver
 
+
+logger = logging.getLogger(__name__)
+
+_ZONE_COMMANDS = {
+    "main": {
+        "power": "PWR", "mute": "AMT", "volume": "MVL", "source": "SLI",
+        "tuner_frequency": "TUN", "preset": "PRS", "listening_mode": "LMD",
+    },
+    "zone2": {
+        "power": "ZPW", "mute": "ZMT", "volume": "ZVL", "source": "SLZ",
+        "tuner_frequency": "TUZ", "preset": "PRZ",
+    },
+}
+_EXTRA_COMMANDS = {
+    "SLP": "sleep_minutes", "SWL": "subwoofer_level", "CTL": "center_level",
+    "DIF": "display_mode", "DIM": "dimmer", "SLA": "audio_selector",
+    "RES": "resolution", "XCN": "xm_channel_name", "XAT": "xm_artist",
+    "XTI": "xm_title", "XCH": "xm_channel", "XCT": "xm_category",
+}
+_MAIN_INPUTS = frozenset({
+    "00", "01", "02", "03", "10", "20", "22", "23", "24", "25",
+    "26", "30", "31", "32",
+})
+_ZONE2_INPUTS = (_MAIN_INPUTS - {"30"}) | {"7F", "80"}
+_LISTENING_MODES = frozenset({
+    "00", "01", "02", "04", "07", "08", "09", "0A", "0B", "0C",
+    "0D", "0F", "11", "13", "40", "41", "42", "43", "44", "45",
+    "50", "51", "52", "80", "81", "82", "83", "84", "85", "86",
+    "89", "8A", "8B", "8C",
+})
+_DISPLAY_MODES = {"default": "00", "audio_format": "02"}
+_DIMMER_LEVELS = {"bright": "00", "dim": "01", "dark": "02", "bright_led_off": "08"}
+_AUDIO_SELECTORS = {"auto": "00", "analog": "02"}
+_RESOLUTIONS = {
+    "through": "00", "auto": "01", "480p": "02", "720p": "03",
+    "1080i": "04", "1080p": "05",
+}
 
 TX_SR706_CAPABILITIES = ReceiverCapabilities(
     model="TX-SR706",
@@ -47,7 +76,11 @@ TX_SR706_CAPABILITIES = ReceiverCapabilities(
     zones={
         "main": ZoneCapabilities(
             power=True, mute=True, volume=True, source=True, tuner=True,
-            preset=True, listening_mode=True, video=True
+            preset=True, listening_mode=True, video=True, metadata=True,
+            extras=frozenset(_EXTRA_COMMANDS.values()) | {
+                "speaker_calibration", "setup_operation", "memory_lock", "preset_memory",
+                "late_night", "re_eq",
+            },
         ),
         "zone2": ZoneCapabilities(
             power=True, mute=True, volume=True, source=True, tuner=True,
@@ -60,7 +93,7 @@ TX_SR706_CAPABILITIES = ReceiverCapabilities(
 class TXSR706Driver(BaseReceiverDriver):
     """Semantic TX-SR706 driver."""
 
-    def __init__(self, transport, event_sink=None) -> None:
+    def __init__(self, transport: SerialTransport, event_sink=None) -> None:
         super().__init__(TX_SR706_CAPABILITIES, event_sink)
         self.protocol = ISCPProtocol(transport, event_sink=self._handle_protocol_message)
 
@@ -72,23 +105,53 @@ class TXSR706Driver(BaseReceiverDriver):
         self.protocol.stop()
         self._invalidate_state()
 
-    def _command(self, command: str, parameter: str) -> CommandResult:
-        # The TX-SR706 normally echoes direct set values in its status
-        # response.  Supplying the expected parameter prevents an unrelated
-        # same-command notification from being consumed while the command is
-        # outstanding.  Commands whose response is not necessarily an echo
-        # can use ISCPProtocol.transact() without this constraint.
-        # 
-        # When the device echoes the command back, we can confirm the state
-        # was accepted and applied. Unsolicited updates will further confirm
-        # state convergence.
-        message = self.protocol.transact(command, parameter, expected_parameter=parameter)
-        self.apply_message(message)
+    def _command(
+        self, command: str, parameter: str, *, echo: bool = True
+    ) -> CommandResult:
+        message = self.protocol.transact(
+            command, parameter, expected_parameter=parameter if echo else None
+        )
+        if message.parameter == "N/A":
+            logger.warning("TX-SR706 command %s is not available", command)
+            return CommandResult(accepted=True, message=f"{command}: not available")
+        changed = self.apply_message(message)
         return CommandResult(
             accepted=True,
             message=f"{command}{parameter}",
             confirmed=True,
-            state_changed=True,
+            state_changed=changed,
+        )
+
+    def _action(self, command: str, parameter: str) -> CommandResult:
+        self.protocol.send(command, parameter)
+        return CommandResult(accepted=True, message=f"{command}{parameter}")
+
+    @staticmethod
+    def _zone_command(zone: str, field: str) -> str:
+        if zone not in _ZONE_COMMANDS or field not in _ZONE_COMMANDS[zone]:
+            raise ValueError(f"{field} is not supported in zone: {zone}")
+        return _ZONE_COMMANDS[zone][field]
+
+    @staticmethod
+    def _choice(value: str, choices: dict[str, str]) -> str:
+        if value not in choices:
+            raise ValueError(f"expected one of: {', '.join(choices)}")
+        return choices[value]
+
+    @staticmethod
+    def _integer(value: int, minimum: int, maximum: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ValueError(f"value must be an integer between {minimum} and {maximum}")
+        return value
+
+    @classmethod
+    def _level_parameter(cls, value: int, minimum: int, maximum: int) -> str:
+        cls._integer(value, minimum, maximum)
+        return "00" if value == 0 else f"{'+' if value > 0 else '-'}{abs(value):X}"
+
+    def _step(self, command: str, direction: str) -> CommandResult:
+        return self._command(
+            command, self._choice(direction, {"up": "UP", "down": "DOWN"}), echo=False
         )
 
     def _handle_protocol_message(self, message: ISCPMessage) -> None:
@@ -102,7 +165,6 @@ class TXSR706Driver(BaseReceiverDriver):
         else:
             raise ValueError(f"unsupported zone: {zone}")
 
-        self._set_zone_field(zone, "power", PowerState.ON if on else PowerState.OFF)
         return result
 
     def set_mute(self, zone: str, muted: bool) -> CommandResult:
@@ -110,10 +172,10 @@ class TXSR706Driver(BaseReceiverDriver):
         if command is None:
             raise ValueError(f"unsupported zone: {zone}")
         result = self._command(command, "01" if muted else "00")
-        self._set_zone_field(
-            zone, "mute", MuteState.MUTED if muted else MuteState.UNMUTED
-        )
         return result
+
+    def toggle_mute(self, zone: str) -> CommandResult:
+        return self._command(self._zone_command(zone, "mute"), "TG", echo=False)
 
     @staticmethod
     def _volume_parameter(value: float) -> str:
@@ -131,78 +193,289 @@ class TXSR706Driver(BaseReceiverDriver):
             raise ValueError(f"unsupported zone: {zone}")
         parameter = self._volume_parameter(value)
         result = self._command(command, parameter)
-        self._set_zone_field(zone, "volume", value)
         return result
+
+    def step_volume(self, zone: str, direction: str) -> CommandResult:
+        return self._step(self._zone_command(zone, "volume"), direction)
 
     def set_source(self, zone: str, source: str) -> CommandResult:
         command = {"main": "SLI", "zone2": "SLZ"}.get(zone)
         if command is None:
             raise ValueError(f"unsupported zone: {zone}")
-        result = self._command(command, source.upper())
-        self._set_zone_field(zone, "source", source.upper())
-        return result
+        parameter = source.upper()
+        if parameter not in (_MAIN_INPUTS if zone == "main" else _ZONE2_INPUTS):
+            raise ValueError(f"unsupported TX-SR706 input for {zone}: {source}")
+        return self._command(command, parameter)
+
+    def step_source(self, direction: str) -> CommandResult:
+        """Cycle the Main input. SLZ stepping is not supported on this model."""
+        return self._step("SLI", direction)
+
+    def set_tuner_frequency(self, zone: str, frequency: str) -> CommandResult:
+        """Use five decimal digits: FM MHz * 100, AM kHz, or satellite channel."""
+        command = self._zone_command(zone, "tuner_frequency")
+        if not re.fullmatch(r"[0-9]{5}", frequency):
+            raise ValueError("tuner frequency must contain five decimal digits")
+        return self._command(command, frequency)
+
+    def step_tuner_frequency(self, zone: str, direction: str) -> CommandResult:
+        return self._step(self._zone_command(zone, "tuner_frequency"), direction)
+
+    def set_preset(self, zone: str, preset: int) -> CommandResult:
+        command = self._zone_command(zone, "preset")
+        return self._command(command, f"{self._integer(preset, 1, 40):02X}")
+
+    def step_preset(self, zone: str, direction: str) -> CommandResult:
+        return self._step(self._zone_command(zone, "preset"), direction)
+
+    def store_preset(self, preset: int) -> CommandResult:
+        return self._action("PRM", f"{self._integer(preset, 1, 40):02X}")
+
+    def set_listening_mode(self, mode: str) -> CommandResult:
+        parameter = mode.upper()
+        if parameter not in _LISTENING_MODES:
+            raise ValueError(f"unsupported TX-SR706 listening mode: {mode}")
+        return self._command("LMD", parameter)
+
+    def step_listening_mode(self, direction: str) -> CommandResult:
+        return self._step("LMD", direction)
+
+    def cycle_listening_mode(self, category: str) -> CommandResult:
+        return self._command(
+            "LMD", self._choice(category, {"movie": "MOVIE", "music": "MUSIC", "game": "GAME"}),
+            echo=False,
+        )
+
+    def set_sleep(self, minutes: int | None) -> CommandResult:
+        parameter = "OFF" if minutes is None else f"{self._integer(minutes, 1, 90):02X}"
+        return self._command("SLP", parameter)
+
+    def cycle_sleep(self) -> CommandResult:
+        return self._command("SLP", "UP", echo=False)
+
+    def calibrate_speakers(self, action: str) -> CommandResult:
+        return self._action("SLC", self._choice(action, {
+            "test": "TEST", "select_channel": "CHSEL", "up": "UP", "down": "DOWN",
+        }))
+
+    def set_subwoofer_level(self, decibels: int) -> CommandResult:
+        return self._command("SWL", self._level_parameter(decibels, -15, 12))
+
+    def step_subwoofer_level(self, direction: str) -> CommandResult:
+        return self._step("SWL", direction)
+
+    def set_center_level(self, decibels: int) -> CommandResult:
+        return self._command("CTL", self._level_parameter(decibels, -12, 12))
+
+    def step_center_level(self, direction: str) -> CommandResult:
+        return self._step("CTL", direction)
+
+    def set_display_mode(self, mode: str) -> CommandResult:
+        return self._command("DIF", self._choice(mode, _DISPLAY_MODES))
+
+    def cycle_display_mode(self) -> CommandResult:
+        return self._command("DIF", "TG", echo=False)
+
+    def set_dimmer(self, level: str) -> CommandResult:
+        return self._command("DIM", self._choice(level, _DIMMER_LEVELS))
+
+    def cycle_dimmer(self) -> CommandResult:
+        return self._command("DIM", "DIM", echo=False)
+
+    def setup_operation(self, action: str) -> CommandResult:
+        return self._action("OSD", self._choice(action, {
+            "menu": "MENU", "up": "UP", "down": "DOWN", "right": "RIGHT",
+            "left": "LEFT", "enter": "ENTER", "exit": "EXIT",
+            "audio": "AUDIO", "video": "VIDEO",
+        }))
+
+    def set_memory_lock(self, locked: bool) -> CommandResult:
+        return self._action("MEM", "LOCK" if locked else "UNLK")
+
+    def set_audio_selector(self, selector: str) -> CommandResult:
+        return self._command("SLA", self._choice(selector, _AUDIO_SELECTORS))
+
+    def cycle_audio_selector(self) -> CommandResult:
+        return self._command("SLA", "UP", echo=False)
+
+    def set_resolution(self, resolution: str) -> CommandResult:
+        return self._command("RES", self._choice(resolution, _RESOLUTIONS))
+
+    def cycle_resolution(self) -> CommandResult:
+        return self._command("RES", "UP", echo=False)
+
+    def set_late_night(self, level: str) -> CommandResult:
+        return self._command("LTN", self._choice(level, {
+            "off": "00", "low": "01", "high": "02", "auto": "03",
+        }))
+
+    def cycle_late_night(self) -> CommandResult:
+        return self._command("LTN", "UP", echo=False)
+
+    def set_re_eq(self, enabled: bool) -> CommandResult:
+        return self._command("RAS", "01" if enabled else "00")
+
+    def toggle_re_eq(self) -> CommandResult:
+        return self._command("RAS", "UP", echo=False)
+
+    def set_xm_channel(self, channel: int) -> CommandResult:
+        return self._command("XCH", f"{self._integer(channel, 0, 255):03d}")
+
+    def step_xm_channel(self, direction: str) -> CommandResult:
+        return self._step("XCH", direction)
+
+    def step_xm_category(self, direction: str) -> CommandResult:
+        return self._step("XCT", direction)
 
     def query(self, command: str, zone: str) -> ISCPMessage:
-        return self.protocol.transact(command, "QSTN")
+        supported = set(_ZONE_COMMANDS.get(zone, {}).values())
+        if zone == "main":
+            supported.update(_EXTRA_COMMANDS)
+            supported.update({"LTN", "RAS"})
+        if command not in supported:
+            raise ValueError(f"query {command} is not supported in zone: {zone}")
+        message = self.protocol.transact(command, "QSTN")
+        self.apply_message(message)
+        return message
+
+    def query_power(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "power"), zone)
+
+    def query_mute(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "mute"), zone)
+
+    def query_volume(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "volume"), zone)
+
+    def query_source(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "source"), zone)
+
+    def query_tuner_frequency(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "tuner_frequency"), zone)
+
+    def query_preset(self, zone: str) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "preset"), zone)
+
+    def query_listening_mode(self) -> ISCPMessage:
+        return self.query("LMD", "main")
+
+    def query_sleep(self) -> ISCPMessage:
+        return self.query("SLP", "main")
+
+    def query_subwoofer_level(self) -> ISCPMessage:
+        return self.query("SWL", "main")
+
+    def query_center_level(self) -> ISCPMessage:
+        return self.query("CTL", "main")
+
+    def query_display_mode(self) -> ISCPMessage:
+        return self.query("DIF", "main")
+
+    def query_dimmer(self) -> ISCPMessage:
+        return self.query("DIM", "main")
+
+    def query_audio_selector(self) -> ISCPMessage:
+        return self.query("SLA", "main")
+
+    def query_resolution(self) -> ISCPMessage:
+        return self.query("RES", "main")
+
+    def query_late_night(self) -> ISCPMessage:
+        return self.query("LTN", "main")
+
+    def query_re_eq(self) -> ISCPMessage:
+        return self.query("RAS", "main")
+
+    def query_xm_channel_name(self) -> ISCPMessage:
+        return self.query("XCN", "main")
+
+    def query_xm_artist(self) -> ISCPMessage:
+        return self.query("XAT", "main")
+
+    def query_xm_title(self) -> ISCPMessage:
+        return self.query("XTI", "main")
+
+    def query_xm_channel(self) -> ISCPMessage:
+        return self.query("XCH", "main")
+
+    def query_xm_category(self) -> ISCPMessage:
+        return self.query("XCT", "main")
 
     def query_all(self) -> None:
-        # Questions documented by the workbook. Response interpretation is
-        # centralized below so the same parser is usable for unsolicited
-        # notifications.
-        for command, zone in (
-            ("PWR", "main"),
-            ("AMT", "main"),
-            ("MVL", "main"),
-            ("SLI", "main"),
-            ("ZPW", "zone2"),
-            ("ZMT", "zone2"),
-            ("ZVL", "zone2"),
-            ("SLZ", "zone2"),
-        ):
-            message = self.query(command, zone)
-            self.apply_message(message, zone_hint=zone)
+        for zone, commands in _ZONE_COMMANDS.items():
+            for command in commands.values():
+                self.query(command, zone)
+        for command in ("SLP", "SWL", "CTL", "DIF", "DIM", "SLA", "RES", "LTN", "RAS"):
+            self.query(command, "main")
+        if self.state.zones["main"].source == "31":
+            for command in ("XCN", "XAT", "XTI", "XCH", "XCT"):
+                self.query(command, "main")
 
-    def apply_message(self, message: ISCPMessage, zone_hint: str | None = None) -> None:
+    def apply_message(self, message: ISCPMessage, zone_hint: str | None = None) -> bool:
         """Translate a native ISCP status message into normalized state."""
         command = message.command
         parameter = message.parameter
-        zone = zone_hint or {
-            "PST": "main",
-            "AMT": "main",
-            "MVL": "main",
-            "SLI": "main",
-            "ZPW": "zone2",
-            "ZMT": "zone2",
-            "ZVL": "zone2",
-            "SLZ": "zone2",
-        }.get(command)
+        zone = zone_hint or next(
+            (name for name, commands in _ZONE_COMMANDS.items() if command in commands.values()),
+            "main" if command in _EXTRA_COMMANDS or command in {"PST", "LTN", "RAS"} else None,
+        )
 
-        if zone is None:
-            return
+        if zone is None or message.unit_type != "1" or message.is_question:
+            return False
+        if parameter == "N/A":
+            logger.warning("TX-SR706 status %s is not available", command)
+            return False
 
-        if command in {"PWR", "PST", "ZPW"}:
-            # The workbook shows PWR command/status examples. Some receiver
-            # firmware uses the command family itself for status; retain this
-            # parser as a tolerant model-level translation.
-            self._set_zone_field(
-                zone, "power",
-                PowerState.ON if parameter == "01" else PowerState.OFF
-            )
-        elif command in {"AMT", "ZMT"}:
-            self._set_zone_field(
-                zone, "mute",
-                MuteState.MUTED if parameter == "01" else MuteState.UNMUTED
-            )
-        elif command in {"MVL", "ZVL"}:
-            self._set_zone_field(zone, "volume", self._volume_value(parameter))
-        elif command in {"SLI", "SLZ"}:
-            self._set_zone_field(zone, "source", parameter)
-        elif command in {"TUN", "TUZ"}:
-            self._set_zone_field(zone, "tuner_frequency", parameter)
-        elif command in {"PRS", "PRZ"}:
-            try:
-                self._set_zone_field(zone, "preset", int(parameter, 16))
-            except ValueError:
-                self._set_zone_extra(zone, "preset_raw", parameter)
-        elif command == "LMD":
-            self._set_zone_field(zone, "listening_mode", parameter)
+        field = next(
+            (key for key, code in _ZONE_COMMANDS[zone].items() if code == command),
+            "power" if command == "PST" else None,
+        )
+        try:
+            value: str | float | int | bool | PowerState | MuteState
+            if field == "power":
+                value = {"00": PowerState.OFF, "01": PowerState.ON}[parameter]
+            elif field == "mute":
+                value = {"00": MuteState.UNMUTED, "01": MuteState.MUTED}[parameter]
+            elif field == "volume":
+                value = self._volume_value(parameter)
+                if not 0 <= value <= 100:
+                    raise ValueError("volume outside 0..100")
+            elif field == "preset":
+                value = int(parameter, 16)
+            elif field is not None:
+                value = parameter
+            elif command == "SLP":
+                value = 0 if parameter == "OFF" else int(parameter, 16)
+            elif command in {"SWL", "CTL"}:
+                if not re.fullmatch(r"00|[+-][0-9A-F]", parameter):
+                    raise ValueError("invalid signed hexadecimal level")
+                value = int(parameter, 16)
+            elif command == "XCH":
+                if not re.fullmatch(r"[0-9]{3}", parameter):
+                    raise ValueError("invalid XM channel")
+                value = self._integer(int(parameter), 0, 255)
+            elif command in {"DIF", "DIM", "SLA", "RES"}:
+                choices = {
+                    "DIF": _DISPLAY_MODES, "DIM": _DIMMER_LEVELS,
+                    "SLA": _AUDIO_SELECTORS, "RES": _RESOLUTIONS,
+                }[command]
+                value = {code: name for name, code in choices.items()}[parameter]
+            elif command == "LTN":
+                value = {"00": "off", "01": "low", "02": "high", "03": "auto"}[parameter]
+            elif command == "RAS":
+                value = {"00": False, "01": True}[parameter]
+            else:
+                value = parameter
+        except (ValueError, KeyError) as exc:
+            raise ProtocolMessageError(f"invalid {command} status: {parameter!r}") from exc
+
+        if field is not None:
+            changed = getattr(self.state.zones[zone], field) != value
+            self._set_zone_field(zone, field, value)
+        else:
+            key = _EXTRA_COMMANDS.get(command, {"LTN": "late_night", "RAS": "re_eq"}.get(command))
+            if key is None:
+                return False
+            changed = self.state.zones[zone].extras.get(key) != value
+            self._set_zone_extra(zone, key, value)
+        return changed

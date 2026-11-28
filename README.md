@@ -218,9 +218,9 @@ Implemented:
 * SSP frame builder/parser, specification-correct byte stuffing, checksum,
   ACK/NACK handling, 100-ms link timeout, up to three retransmissions,
   duplicate-message suppression, and asynchronous Put-message dispatch.
-* TX-SR706 driver for the common Main and Zone 2 controls:
-  power, mute, volume, source, tuner frequency, preset, and listening mode
-  where the workbook documents those controls for the TX-SR706.
+* TX-SR706 driver with parameter-specific Main and Zone 2 command support
+  from the supplied workbook, including queries, relative controls,
+  calibration, display/setup operations, tuner presets, and XM metadata.
 * SR-H1000 driver for the SSP power, mute, gain, and channel controls for
   which the SSP specification supplies the required opcodes. The SR-H1000 is
   modeled as the independent `sirius` source, not as a Main-zone device; the
@@ -229,6 +229,86 @@ Implemented:
 
 The MQTT adapter is intentionally kept thin. It maps normalized commands and
 state to MQTT topics; it does not know receiver-specific command strings.
+
+### TX-SR706 driver API
+
+The driver exposes named semantic methods for every supported command family.
+For zone-aware methods, `zone` is `"main"` or `"zone2"`; directions are `"up"`
+or `"down"`. All query methods return the device's `ISCPMessage` and update
+the same state model as unsolicited notifications.
+
+| Family | Commands | Methods (in addition to `query_*`) |
+| --- | --- | --- |
+| Power | PWR / ZPW | `set_power(zone, on)`, `query_power(zone)` |
+| Muting | AMT / ZMT | `set_mute(zone, muted)`, `toggle_mute(zone)`, `query_mute(zone)` |
+| Volume | MVL / ZVL | `set_volume(zone, value)`, `step_volume(zone, direction)`, `query_volume(zone)` |
+| Input | SLI / SLZ | `set_source(zone, code)`, `step_source(direction)` (Main only), `query_source(zone)` |
+| Tuning | TUN / TUZ | `set_tuner_frequency(zone, digits)`, `step_tuner_frequency(zone, direction)`, `query_tuner_frequency(zone)` |
+| Presets | PRS / PRZ / PRM | `set_preset(zone, number)`, `step_preset(zone, direction)`, `query_preset(zone)`, `store_preset(number)` |
+| Listening mode | LMD | `set_listening_mode(code)`, `step_listening_mode(direction)`, `cycle_listening_mode(category)`, `query_listening_mode()` |
+| Sleep | SLP | `set_sleep(minutes)`, `cycle_sleep()`, `query_sleep()` |
+| Speaker calibration | SLC | `calibrate_speakers(action)` |
+| Temporary speaker levels | SWL / CTL | `set_subwoofer_level(db)`, `step_subwoofer_level(direction)`, `query_subwoofer_level()`; corresponding `*_center_level` methods |
+| Display | DIF | `set_display_mode(mode)`, `cycle_display_mode()`, `query_display_mode()` |
+| Dimmer | DIM | `set_dimmer(level)`, `cycle_dimmer()`, `query_dimmer()` |
+| Setup | OSD | `setup_operation(action)` |
+| Memory lock | MEM | `set_memory_lock(locked)` |
+| Audio selector | SLA | `set_audio_selector(selector)`, `cycle_audio_selector()`, `query_audio_selector()` |
+| Resolution | RES | `set_resolution(resolution)`, `cycle_resolution()`, `query_resolution()` |
+| Late night | LTN | `set_late_night(level)`, `cycle_late_night()`, `query_late_night()` |
+| Re-EQ | RAS | `set_re_eq(enabled)`, `toggle_re_eq()`, `query_re_eq()` |
+| XM channel | XCH | `set_xm_channel(number)`, `step_xm_channel(direction)`, `query_xm_channel()` |
+| XM category | XCT | `step_xm_category(direction)`, `query_xm_category()` |
+| XM metadata | XCN / XAT / XTI | `query_xm_channel_name()`, `query_xm_artist()`, `query_xm_title()` |
+
+Values and limits:
+
+- Volume: 0..100, rounded to the receiver's integer level. State contains the
+  returned level, never the unrounded request.
+- Inputs: Main `00,01,02,03,10,20,22,23,24,25,26,30,31,32`;
+  Zone 2 omits `30` and adds `7F` (off) and `80` (follow Main).
+  Use workbook input codes, not source names.
+- Tuning: exactly five decimal digits (FM MHz multiplied by 100, AM kHz,
+  or satellite channel). Presets: 1..40.
+- Listening modes: workbook-supported hexadecimal codes only. Category
+  cycling accepts `movie`, `music`, or `game`.
+- Sleep: 1..90 minutes; `None` disables it.
+- Subwoofer: -15..12 dB; center: -12..12 dB.
+- Display: `default`, `audio_format`. Dimmer: `bright`, `dim`, `dark`,
+  `bright_led_off`.
+- Calibration: `test`, `select_channel`, `up`, `down`.
+- Setup: `menu`, `up`, `down`, `left`, `right`, `enter`, `exit`, `audio`, `video`.
+- Audio selector: `auto`, `analog`.
+- Resolution: `through`, `auto`, `480p`, `720p`, `1080i`, `1080p`.
+- Late night: `off`, `low`, `high`, `auto`; applicability depends on the
+  Dolby input format (low corresponds to on for TrueHD).
+- XM channel: 0..255. XM commands/input require XM-equipped hardware;
+  the Sirius selector likewise requires the appropriate model/accessory.
+  `query_all()` queries XM metadata only when Main selects XM (`31`).
+
+Unsupported model columns/parameters are not exposed: speaker A/B/layout,
+tone commands, Zone 2 balance/listening modes/input stepping, network/USB,
+HDMI output selection, Audyssey controls, A/V sync, 1-dB volume stepping,
+digit-by-digit direct tuning, memory store/recall, and newer setup keys.
+
+```python
+driver.set_tuner_frequency("main", "10055")  # FM 100.55 MHz
+driver.set_preset("zone2", 40)
+driver.set_sleep(30)
+driver.set_subwoofer_level(-5)
+driver.set_resolution("720p")
+driver.query_xm_artist()
+```
+
+All added controls are available through the Python driver API; this does not
+expand the MQTT command routing. Additional observed values are emitted as
+Main-zone `extras` (e.g. `sleep_minutes`, `subwoofer_level`, `resolution`,
+`xm_artist`) and are published by the existing MQTT state bridge.
+Relative operations match actual status rather than expecting an echo of
+`UP`, `DOWN`, or `TG`. Calibration, setup keys, memory lock, and preset storage
+have no documented readable state here, so return `accepted=True`,
+`confirmed=False` after transmission without fabricating cached values.
+An unavailable status leaves the last known value intact.
 
 ## Shared transaction/event runtime
 
