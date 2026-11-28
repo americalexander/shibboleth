@@ -17,6 +17,7 @@ notification.
 from __future__ import annotations
 
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, TypeVar
@@ -67,11 +68,21 @@ class PendingTransaction(Generic[K, T]):
             self._condition.notify_all()
 
     def wait(self, timeout: float | None = None) -> T:
+        """Wait until the reader completes the transaction or the deadline expires.
+
+        The condition is checked in a loop so a spurious wake-up cannot turn
+        into a false timeout.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._condition:
-            if not self._done:
-                self._condition.wait(timeout)
-            if not self._done:
-                raise ProtocolTimeout("transaction timed out")
+            while not self._done:
+                if deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolTimeout("transaction timed out")
+                self._condition.wait(remaining)
             if self._error is not None:
                 raise self._error
             return self._result  # type: ignore[return-value]
@@ -80,8 +91,9 @@ class PendingTransaction(Generic[K, T]):
 class TransactionRegistry(Generic[K, T]):
     """Thread-safe registry for protocol transactions.
 
-    SSP uses the wire sequence number as ``K``.  ISCP has no transaction ID,
-    so its protocol implementation uses a single pending transaction key.
+    SSP uses the full ``(PROTO, MODID, SEQ)`` wire identity as ``K``.  ISCP
+    has no transaction ID, so its protocol implementation uses a single
+    pending transaction key.
     """
 
     def __init__(self) -> None:

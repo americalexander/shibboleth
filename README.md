@@ -1,3 +1,17 @@
+## 0.2.1 transaction-edge-case hardening
+
+This release hardens the shared SSP/ISCP transaction layer:
+
+- SSP pending transactions are correlated by full `(PROTO, MODID, SEQ)` identity.
+- SSP duplicate MSG handling is based on transaction identity and payload rather than a one-second timer. The exact cached ACK is replayed for retransmissions.
+- SSP keeps the 100 ms link ACK deadline separate from a 200 ms higher-level response deadline.
+- ISCP response matching distinguishes `QSTN` notifications from status responses and supports an `expected_parameter` constraint for commands whose responses echo the requested value.
+- ISCP CR/LF is consumed as a single terminator.
+- Pending waits tolerate condition-variable wakeups by waiting against a monotonic deadline.
+- The TX-SR706 command path uses echoed parameters to reject unrelated same-command notifications when possible.
+
+The ISCP protocol has no transaction identifier, so a same-command unsolicited status that is otherwise identical to a solicited response remains fundamentally ambiguous; callers should use `expected_parameter` where the receiver semantics permit it.
+
 # Receiver Serial Controller
 
 A protocol-independent Python controller for RS-232 audio receivers.

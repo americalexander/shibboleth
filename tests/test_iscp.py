@@ -19,3 +19,11 @@ def test_two_messages_in_one_read():
         ISCPMessage("PWR", "01"),
         ISCPMessage("AMT", "00"),
     ]
+
+
+def test_crlf_is_consumed_as_one_terminator():
+    parser = ISCPParser()
+    assert parser.feed(b"!1PWR01\r\n!1AMT00\n") == [
+        ISCPMessage("PWR", "01"),
+        ISCPMessage("AMT", "00"),
+    ]

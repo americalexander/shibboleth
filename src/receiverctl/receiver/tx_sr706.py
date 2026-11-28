@@ -73,7 +73,12 @@ class TXSR706Driver(BaseReceiverDriver):
         self._set_connected(False)
 
     def _command(self, command: str, parameter: str) -> CommandResult:
-        message = self.protocol.transact(command, parameter)
+        # The TX-SR706 normally echoes direct set values in its status
+        # response.  Supplying the expected parameter prevents an unrelated
+        # same-command notification from being consumed while the command is
+        # outstanding.  Commands whose response is not necessarily an echo
+        # can use ISCPProtocol.transact() without this constraint.
+        message = self.protocol.transact(command, parameter, expected_parameter=parameter)
         self.apply_message(message)
         return CommandResult(
             accepted=True,

@@ -187,3 +187,105 @@ def test_sr_h1000_waits_for_module_ready_and_handles_command_response():
         assert driver.state.sources["sirius"].power.value == "on"
     finally:
         driver.stop()
+
+
+def test_ssp_ignores_ack_from_wrong_module_and_matches_full_identity():
+    attempts = []
+
+    def on_write(data, transport):
+        from receiverctl.protocol.ssp import parse_frame
+        frame = parse_frame(data)
+        if frame.linkop != LinkOp.MSG:
+            return
+        attempts.append(frame.seq)
+        # Same SEQ, wrong MODID must not complete the link transaction.
+        transport.inject(SSPFrame(0x03, frame.modid + 1, frame.seq, LinkOp.ACK).encode())
+        transport.inject(SSPFrame(0x03, frame.modid, frame.seq, LinkOp.ACK).encode())
+        # A response with the right SEQ but wrong MODID must also be ignored.
+        transport.inject(
+            SSPFrame(0x03, frame.modid + 1, frame.seq, LinkOp.MSG, b"\x20\x02\x99\x99").encode()
+        )
+        transport.inject(
+            SSPFrame(0x03, frame.modid, frame.seq, LinkOp.MSG, b"\x20\x02\x00\x00").encode()
+        )
+
+    transport = FakeTransport(on_write)
+    link = SSPLink(transport)
+    link.start()
+    try:
+        assert link.transact(b"\x00\x02\x00", response_opcode=0x2002) == b"\x20\x02\x00\x00"
+        assert attempts == [1]
+    finally:
+        link.stop()
+
+
+def test_ssp_duplicate_message_replays_exact_ack_without_duplicate_event():
+    events = []
+    transport = FakeTransport()
+    link = SSPLink(transport, event_sink=events.append)
+    link.start()
+    try:
+        frame = SSPFrame(0x03, 0x12, 0x34, LinkOp.MSG, b"\x80\x00\x00")
+        transport.inject(frame.encode())
+        time.sleep(0.01)
+        first_ack = transport.writes[-1]
+        transport.inject(frame.encode())
+        time.sleep(0.01)
+        assert transport.writes[-1] == first_ack
+        assert len(events) == 1
+    finally:
+        link.stop()
+
+
+def test_ssp_same_sequence_different_payload_is_new_message():
+    events = []
+    transport = FakeTransport()
+    link = SSPLink(transport, event_sink=events.append)
+    link.start()
+    try:
+        first = SSPFrame(0x03, 0x12, 0x34, LinkOp.MSG, b"\x80\x00\x00")
+        second = SSPFrame(0x03, 0x12, 0x34, LinkOp.MSG, b"\x80\x00\x01")
+        transport.inject(first.encode())
+        transport.inject(second.encode())
+        time.sleep(0.01)
+        assert len(events) == 2
+    finally:
+        link.stop()
+
+
+def test_iscp_same_command_unexpected_parameter_is_dispatched_as_event():
+    events = []
+
+    def on_write(data, transport):
+        # An unsolicited same-command notification arrives first; the actual
+        # command response then echoes the requested parameter.
+        transport.inject(b"!1PWR00\r")
+        transport.inject(b"!1PWR01\r")
+
+    transport = FakeTransport(on_write)
+    protocol = ISCPProtocol(transport, event_sink=events.append)
+    protocol.start()
+    try:
+        message = protocol.transact("PWR", "01", expected_parameter="01")
+        assert message == ISCPMessage("PWR", "01")
+        assert events == [ISCPMessage("PWR", "00")]
+    finally:
+        protocol.stop()
+
+
+def test_iscp_question_response_rejects_qstn_notification():
+    events = []
+
+    def on_write(data, transport):
+        transport.inject(b"!1SLIQSTN\r")
+        transport.inject(b"!1SLI03\r")
+
+    transport = FakeTransport(on_write, )
+    protocol = ISCPProtocol(transport, event_sink=events.append)
+    protocol.start()
+    try:
+        message = protocol.transact("SLI", "QSTN")
+        assert message == ISCPMessage("SLI", "03")
+        assert events == [ISCPMessage("SLI", "QSTN")]
+    finally:
+        protocol.stop()

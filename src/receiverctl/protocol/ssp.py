@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import struct
 import threading
-import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Callable
@@ -207,10 +207,16 @@ class SSPStreamParser:
 
 
 class SSPLink(StreamProtocol):
-    """Reliable SSP link with serialized request/response transactions."""
+    """Reliable SSP link with serialized request/response transactions.
+
+    The SSP link ACK deadline is kept at the protocol's 100-ms requirement.
+    The higher-level response deadline is deliberately longer to leave room
+    for host scheduling and USB/serial latency; these are distinct phases of
+    one SSP transaction.
+    """
 
     ACK_TIMEOUT = 0.100
-    RESPONSE_TIMEOUT = 0.100
+    RESPONSE_TIMEOUT = 0.200
     MAX_RETRANSMISSIONS = 3
     BUSY_RETRY_DELAY = 0.100
 
@@ -228,11 +234,17 @@ class SSPLink(StreamProtocol):
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._tx_lock = threading.Lock()
-        self._pending: TransactionRegistry[int, SSPFrame] = TransactionRegistry()
-        self._link_pending_registry: TransactionRegistry[tuple[int, str], SSPFrame] = TransactionRegistry()
+        self._pending: TransactionRegistry[tuple[int, int, int], SSPFrame] = TransactionRegistry()
+        self._link_pending_registry: TransactionRegistry[tuple[int, int, int, str], SSPFrame] = TransactionRegistry()
         self._parser = SSPStreamParser()
         self._event_sink = event_sink
-        self._recent_incoming: dict[tuple[int, int], tuple[bytes, float]] = {}
+        # Keep the last accepted message for each SSP transaction identity.
+        # A retransmission is identified by the complete (PROTO, MODID, SEQ)
+        # identity plus an identical payload, not by an arbitrary time window.
+        # The cached ACK bytes are resent verbatim so a lost ACK is recovered
+        # without re-dispatching the message.
+        self._recent_incoming: OrderedDict[tuple[int, int, int], tuple[bytes, bytes]] = OrderedDict()
+        self._recent_incoming_limit = 256
 
     def next_seq(self) -> int:
         with self._seq_lock:
@@ -264,10 +276,11 @@ class SSPLink(StreamProtocol):
         with self._tx_lock:
             seq = self.next_seq()
             frame = SSPFrame(self.proto, self.modid, seq, LinkOp.MSG, payload)
-            transaction = self._pending.create(seq)
+            identity = (self.proto, self.modid, seq)
+            transaction = self._pending.create(identity)
             try:
                 for attempt in range(self.MAX_RETRANSMISSIONS + 1):
-                    link_transaction = self._link_pending_registry.create((seq, "link"))
+                    link_transaction = self._link_pending_registry.create((*identity, "link"))
                     self.transport.write(frame.encode())
                     try:
                         link_frame = link_transaction.wait(self.ACK_TIMEOUT)
@@ -276,7 +289,7 @@ class SSPLink(StreamProtocol):
                             raise
                         continue
                     finally:
-                        self._link_pending_registry.pop((seq, "link"))
+                        self._link_pending_registry.pop((*identity, "link"))
 
                     if link_frame.linkop == LinkOp.ACK:
                         break
@@ -305,7 +318,7 @@ class SSPLink(StreamProtocol):
                         )
                 return response.payload
             finally:
-                self._pending.pop(seq)
+                self._pending.pop(identity)
 
     def build_ack(self, seq: int, *, modid: int | None = None) -> bytes:
         return SSPFrame(
@@ -320,7 +333,12 @@ class SSPLink(StreamProtocol):
             if frame.proto != self.proto:
                 continue
             if frame.linkop in {LinkOp.ACK, LinkOp.NACKBUSY, LinkOp.NACKSUM, LinkOp.NACK}:
-                self._link_pending_registry.complete((frame.seq, "link"), frame)
+                # ACK/NACK frames are correlated using the full SSP wire
+                # identity.  A matching SEQ from another module must never
+                # complete our outstanding transaction.
+                self._link_pending_registry.complete(
+                    (frame.proto, frame.modid, frame.seq, "link"), frame
+                )
                 continue
             if frame.linkop != LinkOp.MSG:
                 continue
@@ -335,32 +353,36 @@ class SSPLink(StreamProtocol):
                 continue
 
             # Every valid received MSG is acknowledged at the link layer.
-            # A retransmitted MSG (normally caused by a lost ACK) must be
-            # acknowledged again but must not be processed twice.
+            # Cache the exact ACK so a retransmitted MSG caused by a lost ACK
+            # receives the same wire response without being processed twice.
+            identity = (frame.proto, frame.modid, frame.seq)
+            ack_wire = SSPFrame(
+                self.proto, frame.modid, frame.seq, LinkOp.ACK
+            ).encode()
+            previous = self._recent_incoming.get(identity)
+            if previous is not None and previous[0] == frame.payload:
+                try:
+                    self.transport.write(previous[1])
+                except Exception:
+                    return
+                self._recent_incoming.move_to_end(identity)
+                continue
+
             try:
-                self.transport.write(
-                    SSPFrame(self.proto, frame.modid, frame.seq, LinkOp.ACK).encode()
-                )
+                self.transport.write(ack_wire)
             except Exception:
                 # A lost ACK will cause the peer to retransmit; there is no
                 # useful local recovery to perform here.
                 return
 
-            key = (frame.modid, frame.seq)
-            now = time.monotonic()
-            previous = self._recent_incoming.get(key)
-            if previous is not None and previous[0] == frame.payload and now - previous[1] < 1.0:
-                continue
-            self._recent_incoming[key] = (frame.payload, now)
-            if len(self._recent_incoming) > 64:
-                cutoff = now - 1.0
-                self._recent_incoming = {
-                    k: v for k, v in self._recent_incoming.items() if v[1] >= cutoff
-                }
+            self._recent_incoming[identity] = (frame.payload, ack_wire)
+            self._recent_incoming.move_to_end(identity)
+            while len(self._recent_incoming) > self._recent_incoming_limit:
+                self._recent_incoming.popitem(last=False)
 
             if frame.payload and _is_put(frame.payload):
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
-            elif self._pending.complete(frame.seq, frame):
+            elif self._pending.complete(identity, frame):
                 pass
             else:
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
