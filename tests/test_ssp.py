@@ -1,4 +1,4 @@
-from receiverctl.protocol.ssp import LinkOp, SSPFrame, parse_frame
+from shibboleth.protocol.ssp import LinkOp, SSPFrame, parse_frame
 
 
 def test_ssp_round_trip():

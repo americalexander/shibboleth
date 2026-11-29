@@ -1,4 +1,4 @@
-from receiverctl.protocol.iscp import CR, ISCPMessage, ISCPParser
+from shibboleth.protocol.iscp import CR, ISCPMessage, ISCPParser
 
 
 def test_iscp_encoding():

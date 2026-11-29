@@ -9,8 +9,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from receiverctl.lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState
-from receiverctl.managed_driver import ManagedReceiverDriver
+from shibboleth.lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState
+from shibboleth.managed_driver import ManagedReceiverDriver
 
 
 def test_backoff_config_exponential_sequence():
@@ -100,7 +100,7 @@ def test_connection_lifecycle_error_tracking():
 
 
 def test_recovery_logging_summarizes_failures_without_duplicate_errors(caplog):
-    from receiverctl.lifecycle import LifecycleContext
+    from shibboleth.lifecycle import LifecycleContext
 
     lifecycle = ConnectionLifecycle()
     with caplog.at_level(logging.DEBUG):
@@ -170,7 +170,7 @@ def test_managed_driver_lifecycle_integration():
 
 def test_lifecycle_context_success():
     """Test LifecycleContext marks success correctly."""
-    from receiverctl.lifecycle import LifecycleContext
+    from shibboleth.lifecycle import LifecycleContext
     
     lifecycle = ConnectionLifecycle()
     
@@ -182,7 +182,7 @@ def test_lifecycle_context_success():
 
 def test_lifecycle_context_error_handling():
     """Test LifecycleContext handles errors and transitions to BACKOFF."""
-    from receiverctl.lifecycle import LifecycleContext
+    from shibboleth.lifecycle import LifecycleContext
     
     lifecycle = ConnectionLifecycle()
     
@@ -195,7 +195,7 @@ def test_lifecycle_context_error_handling():
 
 def test_lifecycle_context_missing_success_transitions_to_backoff():
     """Test LifecycleContext transitions to BACKOFF if success not called."""
-    from receiverctl.lifecycle import LifecycleContext
+    from shibboleth.lifecycle import LifecycleContext
     
     lifecycle = ConnectionLifecycle()
     

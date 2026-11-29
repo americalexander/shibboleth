@@ -3,8 +3,8 @@ import threading
 import time
 import logging
 
-from receiverctl.protocol.iscp import ISCPMessage, ISCPProtocol
-from receiverctl.protocol.ssp import LinkOp, SSPFrame, SSPLink, SSPStreamParser
+from shibboleth.protocol.iscp import ISCPMessage, ISCPProtocol
+from shibboleth.protocol.ssp import LinkOp, SSPFrame, SSPLink, SSPStreamParser
 
 
 class FakeTransport:
@@ -69,7 +69,7 @@ def test_ssp_transaction_handles_ack_response_and_put_event():
     def on_write(data, transport):
         if data and data[0] == 0xA4:
             # Decode the outgoing frame with the public parser.
-            from receiverctl.protocol.ssp import parse_frame
+            from shibboleth.protocol.ssp import parse_frame
             outgoing = parse_frame(data)
             if outgoing.linkop == LinkOp.MSG:
                 transport.inject(
@@ -99,7 +99,7 @@ def test_ssp_transaction_retries_after_timeout(caplog):
     attempts = []
 
     def on_write(data, transport):
-        from receiverctl.protocol.ssp import parse_frame
+        from shibboleth.protocol.ssp import parse_frame
         frame = parse_frame(data)
         if frame.linkop != LinkOp.MSG:
             return
@@ -112,7 +112,7 @@ def test_ssp_transaction_retries_after_timeout(caplog):
 
     transport = FakeTransport(on_write)
     link = SSPLink(transport)
-    caplog.set_level(logging.DEBUG, logger="receiverctl.protocol.ssp")
+    caplog.set_level(logging.DEBUG, logger="shibboleth.protocol.ssp")
     link.start()
     try:
         assert link.transact(b"\x00\x02\x00", response_opcode=0x2002) == b"\x20\x02\x00\x00"
@@ -125,7 +125,7 @@ def test_ssp_transaction_retries_after_timeout(caplog):
 
 def test_ssp_response_has_independent_module_sequence():
     def on_write(data, transport):
-        from receiverctl.protocol.ssp import parse_frame
+        from shibboleth.protocol.ssp import parse_frame
         frame = parse_frame(data)
         if frame.linkop == LinkOp.MSG:
             transport.inject(SSPFrame(3, frame.modid, frame.seq, LinkOp.ACK).encode())
@@ -144,7 +144,7 @@ def test_ssp_response_after_interleaved_put_uses_opcode_and_not_sequence():
     events = []
 
     def on_write(data, transport):
-        from receiverctl.protocol.ssp import parse_frame
+        from shibboleth.protocol.ssp import parse_frame
         frame = parse_frame(data)
         if frame.linkop == LinkOp.MSG:
             transport.inject(SSPFrame(3, 0, frame.seq, LinkOp.ACK).encode())
@@ -174,7 +174,7 @@ def test_ssp_sequence_wrap_does_not_suppress_identical_new_notification():
 
 
 def test_ssp_serial_read_failure_reaches_driver_state():
-    from receiverctl.receiver.sr_h1000 import SRH1000Driver
+    from shibboleth.receiver.sr_h1000 import SRH1000Driver
 
     class BrokenTransport(FakeTransport):
         def read(self, size=1):
@@ -192,7 +192,7 @@ def test_ssp_corrupt_ack_does_not_complete_link_transaction():
     attempts = []
 
     def on_write(data, transport):
-        from receiverctl.protocol.ssp import parse_frame
+        from shibboleth.protocol.ssp import parse_frame
         frame = parse_frame(data)
         if frame.linkop == LinkOp.MSG:
             attempts.append(frame.seq)
@@ -227,7 +227,7 @@ def test_ssp_ack_write_failure_is_reported_not_silenced():
 
 
 def test_iscp_reader_parse_failure_is_logged_and_invalidates_state(caplog):
-    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
 
     transport = FakeTransport()
     driver = TXSR706Driver(transport)
@@ -251,7 +251,7 @@ def test_iscp_reader_parse_failure_is_logged_and_invalidates_state(caplog):
 
 
 def test_protocol_debug_logging_redacts_received_metadata(caplog):
-    from receiverctl.protocol.iscp import ISCPMessage
+    from shibboleth.protocol.iscp import ISCPMessage
 
     transport = FakeTransport()
     transport.open()
@@ -283,7 +283,7 @@ def test_iscp_transaction_dispatches_unrelated_notification():
 
 
 def test_tx_sr706_command_updates_state_only_from_response():
-    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
 
     def on_write(data, transport):
         transport.inject(data)
@@ -300,7 +300,7 @@ def test_tx_sr706_command_updates_state_only_from_response():
 
 
 def test_tx_sr706_relative_command_waits_for_actual_status():
-    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
 
     def on_write(data, transport):
         assert data == b"!1MVLUP\r"
@@ -318,7 +318,7 @@ def test_tx_sr706_relative_command_waits_for_actual_status():
 
 
 def test_tx_sr706_action_only_command_does_not_wait_for_echo():
-    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
 
     transport = FakeTransport()
     driver = TXSR706Driver(transport)
@@ -333,8 +333,8 @@ def test_tx_sr706_action_only_command_does_not_wait_for_echo():
 
 
 def test_sr_h1000_waits_for_module_ready_and_handles_command_response():
-    from receiverctl.receiver.sr_h1000 import SRH1000Driver
-    from receiverctl.protocol.ssp import parse_frame
+    from shibboleth.receiver.sr_h1000 import SRH1000Driver
+    from shibboleth.protocol.ssp import parse_frame
 
     def on_write(data, transport):
         frame = parse_frame(data)
@@ -373,7 +373,7 @@ def test_ssp_ignores_ack_from_wrong_module_and_matches_full_identity():
     attempts = []
 
     def on_write(data, transport):
-        from receiverctl.protocol.ssp import parse_frame
+        from shibboleth.protocol.ssp import parse_frame
         frame = parse_frame(data)
         if frame.linkop != LinkOp.MSG:
             return

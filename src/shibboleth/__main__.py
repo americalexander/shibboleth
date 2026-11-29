@@ -1,6 +1,6 @@
 """Command-line entry point.
 
-    receiverctl --config /etc/receiverctl.yaml
+    shibboleth --config /etc/shibboleth.yaml
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ def configure_logging(config: AppConfig) -> Generator[None]:
     root = logging.getLogger()
     previous_root_level = root.level
     levels = {
-        "receiverctl.protocol.ssp.wire": "WARNING",
-        "receiverctl.protocol.iscp.wire": "WARNING",
+        "shibboleth.protocol.ssp.wire": "WARNING",
+        "shibboleth.protocol.iscp.wire": "WARNING",
         **config.log_levels,
     }
     previous_levels = {name: logging.getLogger(name).level for name in levels}
@@ -57,7 +57,7 @@ def configure_logging(config: AppConfig) -> Generator[None]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="receiverctl")
+    parser = argparse.ArgumentParser(prog="shibboleth")
     parser.add_argument(
         "-c", "--config", type=Path, required=True,
         help="path to the YAML configuration file",
@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(args.config)
     except ConfigError as exc:
-        print(f"receiverctl: configuration error: {exc}", file=sys.stderr)
+        print(f"shibboleth: configuration error: {exc}", file=sys.stderr)
         return 2
 
     stop = threading.Event()

@@ -3,9 +3,9 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from receiverctl.__main__ import configure_logging, main
-from receiverctl.config import ConfigError, load_config, parse_config
-from receiverctl.lifecycle import BackoffConfig
+from shibboleth.__main__ import configure_logging, main
+from shibboleth.config import ConfigError, load_config, parse_config
+from shibboleth.lifecycle import BackoffConfig
 
 
 def base(**receiver):
@@ -75,15 +75,15 @@ def test_backoff_overflow_is_capped():
 
 def test_logging_logger_overrides():
     data = base()
-    data["logging"] = {"level": "info", "loggers": {"receiverctl.protocol.ssp": "debug"}}
+    data["logging"] = {"level": "info", "loggers": {"shibboleth.protocol.ssp": "debug"}}
     config = parse_config(data)
     assert config.log_level == "INFO"
-    assert config.log_levels == {"receiverctl.protocol.ssp": "DEBUG"}
+    assert config.log_levels == {"shibboleth.protocol.ssp": "DEBUG"}
 
 
 @pytest.mark.parametrize("overrides", [
-    [], {"": "DEBUG"}, {"unrelated": "DEBUG"}, {"receiverctl.protocol": "TRACE"},
-    {"receiverctl..ssp": "DEBUG"}, {"receiverctl.protocol": True},
+    [], {"": "DEBUG"}, {"unrelated": "DEBUG"}, {"shibboleth.protocol": "TRACE"},
+    {"shibboleth..ssp": "DEBUG"}, {"shibboleth.protocol": True},
 ])
 def test_invalid_logger_overrides_rejected(overrides):
     data = base()
@@ -100,29 +100,29 @@ def test_queue_logging_filters_and_preserves_concurrent_records(monkeypatch):
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", root.level)
-    for name in ("receiverctl.protocol.ssp", "receiverctl.protocol.ssp.wire",
-                 "receiverctl.protocol.iscp.wire", "receiverctl.app"):
+    for name in ("shibboleth.protocol.ssp", "shibboleth.protocol.ssp.wire",
+                 "shibboleth.protocol.iscp.wire", "shibboleth.app"):
         monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
     data = base()
-    data["logging"] = {"level": "INFO", "loggers": {"receiverctl.protocol.ssp": "DEBUG"}}
+    data["logging"] = {"level": "INFO", "loggers": {"shibboleth.protocol.ssp": "DEBUG"}}
     with configure_logging(parse_config(data)):
-        logging.getLogger("receiverctl.app").debug("filtered application detail")
-        logging.getLogger("receiverctl.protocol.ssp.wire").debug("filtered wire detail")
+        logging.getLogger("shibboleth.app").debug("filtered application detail")
+        logging.getLogger("shibboleth.protocol.ssp.wire").debug("filtered wire detail")
         with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(lambda n: logging.getLogger("receiverctl.protocol.ssp").debug("record-%d", n), range(40)))
+            list(pool.map(lambda n: logging.getLogger("shibboleth.protocol.ssp").debug("record-%d", n), range(40)))
     lines = output.getvalue().splitlines()
     assert len(lines) == 40
     assert all("ThreadPoolExecutor" in line for line in lines)
     assert {line.split("record-")[1] for line in lines} == {str(n) for n in range(40)}
     assert root.handlers == []
-    assert logging.getLogger("receiverctl.protocol.ssp").level == logging.NOTSET
+    assert logging.getLogger("shibboleth.protocol.ssp").level == logging.NOTSET
 
 
 def test_logging_output_does_not_block_producer(monkeypatch):
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", root.level)
-    for name in ("receiverctl.protocol.ssp.wire", "receiverctl.protocol.iscp.wire"):
+    for name in ("shibboleth.protocol.ssp.wire", "shibboleth.protocol.iscp.wire"):
         monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
     writing = threading.Event()
     release = threading.Event()

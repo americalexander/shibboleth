@@ -28,9 +28,14 @@ The ISCP protocol has no transaction identifier, so a same-command unsolicited s
 - Exponential backoff (1s, 2s, 4s, 8s, 16s, 30s, 60s, ...) with configurable maximum prevents flood-retry on persistent failures.
 - No Python process restart required for recovery.
 
-# Receiver Serial Controller
+# shibboleth
 
 A protocol-independent Python controller for RS-232 audio receivers.
+
+The distribution, Python package, and CLI command are all named `shibboleth`.
+Import modules from `shibboleth`, or run `python -m shibboleth`.
+Existing deployment commands, imports, and logger overrides must use this name;
+MQTT topic names remain configurable and unchanged.
 
 The first supported devices are:
 
@@ -86,10 +91,10 @@ Normally the YAML file described under *Configuration* below is used; the same
 settings can be built in code:
 
 ```python
-from receiverctl.app import AppConfig, ReceiverApplication
-from receiverctl.lifecycle import BackoffConfig
-from receiverctl.transport import SerialConfig
-from receiverctl.mqtt import MQTTConfig
+from shibboleth.app import AppConfig, ReceiverApplication
+from shibboleth.lifecycle import BackoffConfig
+from shibboleth.transport import SerialConfig
+from shibboleth.mqtt import MQTTConfig
 
 config = AppConfig(
     receiver_type="sr_h1000",
@@ -470,7 +475,7 @@ must not be connected directly to true RS-232 voltage levels.
 
 The daemon is configured with a YAML file passed on the command line:
 
-    receiverctl --config /etc/receiverctl.yaml
+    shibboleth --config /etc/shibboleth.yaml
 
 TX-SR706:
 
@@ -487,7 +492,7 @@ TX-SR706:
     mqtt:
       host: mqtt.example
       port: 1883
-      username: receiverctl
+      username: shibboleth
       password: "..."             # quote it; restrict file mode (chmod 600)
       base_topic: receiver
       reconnect_min_delay: 1
@@ -496,8 +501,8 @@ TX-SR706:
     logging:
       level: INFO
       loggers:
-        receiverctl.protocol.ssp: DEBUG
-        receiverctl.protocol.iscp: DEBUG
+        shibboleth.protocol.ssp: DEBUG
+        shibboleth.protocol.iscp: DEBUG
 
 SR-H1000:
 
@@ -517,7 +522,7 @@ a default. Invalid configuration exits with status 2.
 
 `logging.level` defaults to `INFO` and accepts `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, or `CRITICAL`. Optional `logging.loggers` overrides named
-`receiverctl` loggers and their children; logger names and levels are validated
+`shibboleth` loggers and their children; logger names and levels are validated
 at startup.
 
 | Level | Events |
@@ -534,13 +539,13 @@ For protocol diagnosis without application DEBUG noise:
 logging:
   level: INFO
   loggers:
-    receiverctl.protocol.ssp: DEBUG
-    receiverctl.protocol.iscp: DEBUG
-    receiverctl.mqtt.paho: WARNING
+    shibboleth.protocol.ssp: DEBUG
+    shibboleth.protocol.iscp: DEBUG
+    shibboleth.mqtt.paho: WARNING
 ```
 
-Wire loggers (`receiverctl.protocol.ssp.wire` and
-`receiverctl.protocol.iscp.wire`) default to `WARNING`, even when the general
+Wire loggers (`shibboleth.protocol.ssp.wire` and
+`shibboleth.protocol.iscp.wire`) default to `WARNING`, even when the general
 level is DEBUG. Explicitly set either to DEBUG to enable bounded (64-byte)
 hex dumps of safe outgoing commands/link replies. Received payloads and
 unknown/sensitive command parameters are redacted; decoded public control

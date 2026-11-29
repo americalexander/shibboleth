@@ -21,7 +21,7 @@ dev = [
 ]
 
 [project.scripts]
-receiverctl = "receiverctl.__main__:main"
+shibboleth = "shibboleth.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

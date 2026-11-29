@@ -4,8 +4,8 @@ from unittest.mock import MagicMock
 import logging
 from concurrent.futures import ThreadPoolExecutor
 
-from receiverctl.models import PowerState, ReceiverState, ZoneState
-from receiverctl.mqtt import MQTTAdapter, MQTTConfig
+from shibboleth.models import PowerState, ReceiverState, ZoneState
+from shibboleth.mqtt import MQTTAdapter, MQTTConfig
 
 
 class FakeDriver:

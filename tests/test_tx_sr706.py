@@ -2,10 +2,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from receiverctl.models import MuteState, PowerState
-from receiverctl.protocol.base import ProtocolMessageError, ProtocolTimeout
-from receiverctl.protocol.iscp import ISCPMessage
-from receiverctl.receiver.tx_sr706 import TXSR706Driver
+from shibboleth.models import MuteState, PowerState
+from shibboleth.protocol.base import ProtocolMessageError, ProtocolTimeout
+from shibboleth.protocol.iscp import ISCPMessage
+from shibboleth.receiver.tx_sr706 import TXSR706Driver
 
 
 def test_tx_sr706_volume_encoding():

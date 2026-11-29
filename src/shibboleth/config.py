@@ -15,7 +15,7 @@ Example (TX-SR706)::
     mqtt:
       host: mqtt.example
       port: 1883
-      username: receiverctl
+      username: shibboleth
       password: "..."           # quote it; keep the file mode 0600
       base_topic: receiver
       reconnect_min_delay: 1
@@ -137,9 +137,9 @@ def parse_config(data: Any) -> AppConfig:
     log_levels = {}
     for name, value in overrides.items():
         if not isinstance(name, str) or not (
-            name == "receiverctl" or name.startswith("receiverctl.")
+            name == "shibboleth" or name.startswith("shibboleth.")
         ) or any(not part.isidentifier() for part in name.split(".")):
-            raise ConfigError("logging.loggers names must be receiverctl logger names")
+            raise ConfigError("logging.loggers names must be shibboleth logger names")
         override = _string(value, f"logging.loggers.{name}").upper()
         if override not in LOG_LEVELS:
             raise ConfigError(f"logging.loggers.{name} must be one of: {', '.join(LOG_LEVELS)}")

@@ -1,11 +1,11 @@
-from receiverctl.models import MuteState, PowerState
-from receiverctl.receiver.sr_h1000 import SRH1000Driver
+from shibboleth.models import MuteState, PowerState
+from shibboleth.receiver.sr_h1000 import SRH1000Driver
 import struct
 
 import pytest
-from receiverctl.protocol.base import ProtocolMessageError, ProtocolTimeout
-from receiverctl.protocol.ssp import LinkOp, SSPFrame
-from receiverctl.receiver.sr_h1000 import SSPCommandError
+from shibboleth.protocol.base import ProtocolMessageError, ProtocolTimeout
+from shibboleth.protocol.ssp import LinkOp, SSPFrame
+from shibboleth.receiver.sr_h1000 import SSPCommandError
 
 
 class DummyTransport:
