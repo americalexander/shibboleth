@@ -93,11 +93,11 @@ class ManagedReceiverDriver:
                 elif state == ConnectionState.RECONNECT:
                     self._handle_reconnect()
                 else:
-                    logger.warning(f"unhandled state: {state}")
+                    logger.warning("unhandled state: %s", state)
                     time.sleep(0.1)
 
         except Exception:
-            logger.exception("fatal error in lifecycle loop")
+            logger.critical("fatal error in lifecycle loop", exc_info=True)
         finally:
             logger.info("lifecycle loop exiting")
             try:
@@ -119,7 +119,7 @@ class ManagedReceiverDriver:
         """OPENING_SERIAL: Attempt to open the serial port."""
         with LifecycleContext(self.lifecycle, "open_serial") as ctx:
             if self.transport.is_open:
-                logger.info("serial port already open")
+                logger.debug("serial port already open")
             else:
                 self.transport.open()
                 if not self.transport.is_open:
@@ -135,7 +135,7 @@ class ManagedReceiverDriver:
         """PROTOCOL_INIT: Start the driver protocol."""
         with LifecycleContext(self.lifecycle, "protocol_init") as ctx:
             self.driver.start()
-            logger.info("driver protocol started")
+            logger.debug("driver protocol started")
             ctx.success()
         
         if self.lifecycle.state == ConnectionState.PROTOCOL_INIT:
@@ -168,7 +168,7 @@ class ManagedReceiverDriver:
 
         # Timeout
         error = TimeoutError(f"device did not report ready within {timeout}s")
-        logger.error(f"{error}")
+        logger.debug("readiness wait failed: %s", error)
         self.lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
 
     def _handle_query_state(self) -> None:
@@ -199,7 +199,7 @@ class ManagedReceiverDriver:
 
             state = self.driver.state
             if not state.connected or not state.ready:
-                logger.warning("connection lost (connected or ready flag cleared)")
+                logger.debug("connection lost (connected or ready flag cleared)")
                 self.lifecycle.transition_to(
                     ConnectionState.BACKOFF,
                     error=RuntimeError("driver lost connection"),
@@ -212,7 +212,7 @@ class ManagedReceiverDriver:
         """BACKOFF: Wait before attempting reconnection."""
         delay = self.lifecycle.get_backoff_delay()
         attempt = self.lifecycle.attempt
-        logger.info(f"backing off before reconnection (attempt {attempt}, delay {delay}s)")
+        logger.debug("backing off before reconnection attempt=%d delay=%.3fs", attempt, delay)
 
         # Sleep in small increments so we can respond to stop() quickly
         deadline = time.monotonic() + delay
@@ -236,5 +236,5 @@ class ManagedReceiverDriver:
             logger.exception("error closing transport during reconnect")
 
         # Clear state invalidation so we don't retain stale values
-        logger.info("attempting reconnection")
+        logger.debug("attempting reconnection")
         self.lifecycle.transition_to(ConnectionState.OPENING_SERIAL)

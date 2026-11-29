@@ -1,6 +1,9 @@
 import pytest
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
-from receiverctl.__main__ import main
+from receiverctl.__main__ import configure_logging, main
 from receiverctl.config import ConfigError, load_config, parse_config
 from receiverctl.lifecycle import BackoffConfig
 
@@ -68,3 +71,84 @@ def test_main_missing_file_returns_2(tmp_path, capsys):
 
 def test_backoff_overflow_is_capped():
     assert BackoffConfig().next_delay(10_000) == 60
+
+
+def test_logging_logger_overrides():
+    data = base()
+    data["logging"] = {"level": "info", "loggers": {"receiverctl.protocol.ssp": "debug"}}
+    config = parse_config(data)
+    assert config.log_level == "INFO"
+    assert config.log_levels == {"receiverctl.protocol.ssp": "DEBUG"}
+
+
+@pytest.mark.parametrize("overrides", [
+    [], {"": "DEBUG"}, {"unrelated": "DEBUG"}, {"receiverctl.protocol": "TRACE"},
+    {"receiverctl..ssp": "DEBUG"}, {"receiverctl.protocol": True},
+])
+def test_invalid_logger_overrides_rejected(overrides):
+    data = base()
+    data["logging"] = {"loggers": overrides}
+    with pytest.raises(ConfigError):
+        parse_config(data)
+
+
+def test_queue_logging_filters_and_preserves_concurrent_records(monkeypatch):
+    from io import StringIO
+
+    output = StringIO()
+    monkeypatch.setattr("sys.stderr", output)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    for name in ("receiverctl.protocol.ssp", "receiverctl.protocol.ssp.wire",
+                 "receiverctl.protocol.iscp.wire", "receiverctl.app"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
+    data = base()
+    data["logging"] = {"level": "INFO", "loggers": {"receiverctl.protocol.ssp": "DEBUG"}}
+    with configure_logging(parse_config(data)):
+        logging.getLogger("receiverctl.app").debug("filtered application detail")
+        logging.getLogger("receiverctl.protocol.ssp.wire").debug("filtered wire detail")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda n: logging.getLogger("receiverctl.protocol.ssp").debug("record-%d", n), range(40)))
+    lines = output.getvalue().splitlines()
+    assert len(lines) == 40
+    assert all("ThreadPoolExecutor" in line for line in lines)
+    assert {line.split("record-")[1] for line in lines} == {str(n) for n in range(40)}
+    assert root.handlers == []
+    assert logging.getLogger("receiverctl.protocol.ssp").level == logging.NOTSET
+
+
+def test_logging_output_does_not_block_producer(monkeypatch):
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    for name in ("receiverctl.protocol.ssp.wire", "receiverctl.protocol.iscp.wire"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
+    writing = threading.Event()
+    release = threading.Event()
+
+    class SlowOutput:
+        def write(self, text):
+            writing.set()
+            assert release.wait(2)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr("sys.stderr", SlowOutput())
+    with configure_logging(parse_config(base())):
+        try:
+            root.info("first record")
+            assert writing.wait(1)
+            producer_done = threading.Event()
+
+            def produce():
+                root.info("second record")
+                producer_done.set()
+
+            thread = threading.Thread(target=produce)
+            thread.start()
+            assert producer_done.wait(1)
+            thread.join(1)
+        finally:
+            release.set()

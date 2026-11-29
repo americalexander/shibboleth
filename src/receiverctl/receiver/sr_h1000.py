@@ -160,7 +160,7 @@ class SRH1000Driver(BaseReceiverDriver):
         self._invalidate_state()
 
     def _link_failed(self, error: BaseException) -> None:
-        logger.error("SSP connection failed: %s", error)
+        logger.debug("SSP connection invalidated: %s", error)
         self._module_ready.clear()
         self._invalidate_state()
 
@@ -191,6 +191,7 @@ class SRH1000Driver(BaseReceiverDriver):
                 reader.finish()
                 if error == 0x0101:
                     self._invalidate_channel()
+                logger.warning("SSP receiver rejected opcode=%04x error=%04x", opcode, error)
                 raise SSPCommandError(opcode, error)
             info = self._decode(opcode, reader)
             reader.finish()
@@ -228,9 +229,17 @@ class SRH1000Driver(BaseReceiverDriver):
                 before = deepcopy(self._state)
             self._exchange(opcode, params, timeout=timeout)
             if readback is not None:
-                self._exchange(readback, readback_params)
+                logger.debug("SSP verifying command=%04x with readback=%04x", opcode, readback)
+                try:
+                    self._exchange(readback, readback_params)
+                except (ProtocolError, SSPCommandError, OSError):
+                    logger.error("SR-H1000 command=%04x confirmed but readback=%04x failed; state not verified",
+                                 opcode, readback)
+                    raise
             with self._lock:
                 changed = before != self._state
+            logger.info("SR-H1000 command=%04x accepted=True confirmed=True state_changed=%s",
+                        opcode, changed)
             return CommandResult(True, "SSP response successful", True, changed)
 
     def _decode(self, opcode: int, r: _Reader) -> Info:
@@ -394,6 +403,7 @@ class SRH1000Driver(BaseReceiverDriver):
             self._select_channel(info["channel"])
         elif opcode in (0x4016, 0x8004):
             system, code, subcode = info["system"], info["code"], info["subcode"]
+            logger.debug("SSP status system=%d code=%d subcode=%d", system, code, subcode)
             with self._lock:
                 statuses = dict(self._state.sources["sirius"].extras.get("status", {}))
             statuses[str(system)] = {"code": code, "subcode": subcode}
@@ -405,6 +415,7 @@ class SRH1000Driver(BaseReceiverDriver):
                     self._select_channel(subcode)
                     self._set_source_extra("sirius", "tune_completed", code == 0)
                     if code == 0:
+                        logger.info("SSP tune completed channel=%d", subcode)
                         with self._lock:
                             self._tune_completions += 1
             elif system in (4, 10) and code == 1:
@@ -466,6 +477,7 @@ class SRH1000Driver(BaseReceiverDriver):
         self._publish_channel(info)
 
     def _invalidate_channel(self) -> None:
+        logger.debug("SSP channel information invalidated; channel number retained as last-known")
         self._set_source_extra("sirius", "channel_valid", False)
         self._set_source_extra("sirius", "tune_completed", False)
         self._set_source_extra("sirius", "channels", {})
@@ -479,6 +491,7 @@ class SRH1000Driver(BaseReceiverDriver):
             if opcode == 0x8000:
                 status = r.bounded(0, 1)
                 r.finish()
+                logger.info("SSP module readiness status=%d", status)
                 self._generation = None
                 self._invalidate_channel()
                 if status == 0:
@@ -491,8 +504,10 @@ class SRH1000Driver(BaseReceiverDriver):
             info = self._decode(opcode, r)
             r.finish()
             self._observe(opcode, info)
-        except ProtocolMessageError:
-            logger.exception("malformed SSP notification: %s", frame.payload.hex())
+        except ProtocolMessageError as error:
+            logger.warning("malformed SSP notification module=%02x seq=%02x bytes=%d: %s",
+                           frame.modid, frame.seq, len(frame.payload), error)
+            logger.debug("malformed SSP notification details", exc_info=True)
 
     def set_power(self, zone: str, on: bool) -> CommandResult:
         raise ValueError("SR-H1000 power is a source-level control")

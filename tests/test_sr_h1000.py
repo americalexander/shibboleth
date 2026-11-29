@@ -458,3 +458,18 @@ def test_malformed_information_is_rejected_atomically(monkeypatch, method, args,
     with pytest.raises(ProtocolMessageError):
         getattr(driver, method)(*args)
     assert driver.state.sources["sirius"].extras == {}
+
+
+def test_readback_failure_logs_confirmation_without_claiming_verified_state(monkeypatch, caplog):
+    driver = SRH1000Driver(DummyTransport())
+
+    def request(opcode, params=b"", **kwargs):
+        if opcode == 0x4003:
+            raise ProtocolTimeout("no readback")
+        return reply(opcode)
+
+    monkeypatch.setattr(driver, "_request", request)
+    with pytest.raises(ProtocolTimeout):
+        driver.set_source_mute("sirius", True)
+    assert "confirmed but readback=4003 failed; state not verified" in caplog.text
+    assert driver.state.sources["sirius"].mute == MuteState.UNKNOWN

@@ -95,7 +95,13 @@ class TXSR706Driver(BaseReceiverDriver):
 
     def __init__(self, transport: SerialTransport, event_sink=None) -> None:
         super().__init__(TX_SR706_CAPABILITIES, event_sink)
-        self.protocol = ISCPProtocol(transport, event_sink=self._handle_protocol_message)
+        self.protocol = ISCPProtocol(
+            transport, event_sink=self._handle_protocol_message, error_sink=self._link_failed,
+        )
+
+    def _link_failed(self, error: BaseException) -> None:
+        logger.debug("ISCP connection invalidated: %s", error)
+        self._invalidate_state()
 
     def start(self) -> None:
         self.protocol.start()
@@ -115,6 +121,7 @@ class TXSR706Driver(BaseReceiverDriver):
             logger.warning("TX-SR706 command %s is not available", command)
             return CommandResult(accepted=True, message=f"{command}: not available")
         changed = self.apply_message(message)
+        logger.info("TX-SR706 command=%s accepted=True confirmed=True state_changed=%s", command, changed)
         return CommandResult(
             accepted=True,
             message=f"{command}{parameter}",
@@ -124,6 +131,7 @@ class TXSR706Driver(BaseReceiverDriver):
 
     def _action(self, command: str, parameter: str) -> CommandResult:
         self.protocol.send(command, parameter)
+        logger.info("TX-SR706 action=%s accepted=True confirmed=False", command)
         return CommandResult(accepted=True, message=f"{command}{parameter}")
 
     @staticmethod

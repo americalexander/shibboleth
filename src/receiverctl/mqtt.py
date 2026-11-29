@@ -35,6 +35,8 @@ import json
 import logging
 import math
 import re
+import threading
+import time
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Callable
@@ -143,12 +145,18 @@ class MQTTAdapter:
         self.driver = driver
         self.event_sink = event_sink
         self._connection_state: str | None = None
+        self._connection_lock = threading.Lock()
+        self._connect_failures = 0
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client.enable_logger(logging.getLogger(__name__ + ".paho"))
         if config.username is not None:
             self.client.username_pw_set(config.username, config.password)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
+        self.client.on_connect_fail = self._on_connect_fail
+        self.client.on_subscribe = self._on_subscribe
+        self.client.on_publish = self._on_publish
 
     def _topic(self, suffix: str) -> str:
         return f"{self.config.base_topic}/{suffix}"
@@ -159,19 +167,50 @@ class MQTTAdapter:
         if reason_code.is_failure:
             # Paho keeps retrying with backoff; credentials may be fixed
             # broker-side, so this is logged rather than treated as fatal.
-            logger.error(
-                "MQTT broker %s:%s refused connection: %s (will retry)",
-                self.config.host, self.config.port, reason_code,
-            )
+            self._log_connect_failure(reason_code)
             return
-        logger.info("MQTT connected to %s:%s", self.config.host, self.config.port)
+        with self._connection_lock:
+            failures = self._connect_failures
+            self._connect_failures = 0
+        logger.info("MQTT connected to %s:%s recovered_after_attempts=%d",
+                    self.config.host, self.config.port, failures)
         # Subscriptions do not survive a clean session, so redo them on every
         # connect, then republish everything: QoS 0 publishes made while the
         # broker was unreachable were dropped, leaving retained state stale.
-        client.subscribe(self._topic("+/+/set"))
-        client.subscribe(self._topic("sources/+/+/set"))
-        client.publish(self._topic("availability"), "online", retain=True)
+        for suffix in ("+/+/set", "sources/+/+/set"):
+            topic = self._topic(suffix)
+            rc, mid = client.subscribe(topic)
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.error("MQTT subscription could not be queued topic=%s rc=%s", topic, rc)
+            else:
+                logger.debug("MQTT subscription queued topic=%s mid=%s", topic, mid)
+        self._publish(self._topic("availability"), "online", retain=True)
         self._publish_snapshot()
+
+    def _log_connect_failure(self, reason: Any) -> None:
+        with self._connection_lock:
+            self._connect_failures += 1
+            attempt = self._connect_failures
+        level = logging.WARNING if attempt & (attempt - 1) == 0 else logging.DEBUG
+        logger.log(level, "MQTT connection failed host=%s port=%d attempt=%d reason=%s (will retry)",
+                   self.config.host, self.config.port, attempt, reason)
+
+    def _on_connect_fail(self, client, userdata) -> None:
+        self._log_connect_failure("broker unavailable")
+
+    def _on_subscribe(self, client, userdata, mid, reason_codes, properties) -> None:
+        if any(code.is_failure for code in reason_codes):
+            logger.error("MQTT subscription rejected mid=%s reason_codes=%s", mid, reason_codes)
+        else:
+            logger.debug("MQTT subscription confirmed mid=%s", mid)
+
+    def _on_publish(self, client, userdata, mid, reason_code, properties) -> None:
+        if reason_code.is_failure:
+            logger.error("MQTT publication failed mid=%s reason=%s", mid, reason_code)
+        else:
+            # All bridge publishes use QoS 0: completion is network transfer,
+            # not a broker acknowledgement or proof of downstream delivery.
+            logger.debug("MQTT QoS0 transmission completed mid=%s", mid)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties) -> None:
         if reason_code.is_failure:
@@ -185,7 +224,7 @@ class MQTTAdapter:
         try:
             self._handle_command(msg)
         except CommandError as exc:
-            logger.warning("rejected command on %s: %s", msg.topic, exc)
+            logger.warning("rejected command on %s (validation/readiness failure)", msg.topic)
             self._publish_error(msg.topic, str(exc))
         except Exception as exc:  # never let an exception kill the Paho thread
             logger.exception("command on %s failed", msg.topic)
@@ -232,13 +271,28 @@ class MQTTAdapter:
 
         parser, method = table[field]
         argument = parser(value)
+        started = time.monotonic()
+        logger.debug("dispatching MQTT command kind=%s owner=%s field=%s", kind, owner, field)
         result = getattr(self.driver, method)(owner, argument)
         if result is not None and not result.accepted:
             raise CommandError(result.message or "command rejected")
+        logger.info("MQTT command kind=%s owner=%s field=%s accepted=%s confirmed=%s state_changed=%s elapsed=%.3fs",
+                    kind, owner, field, result.accepted if result is not None else "unknown",
+                    result.confirmed if result is not None else "unknown",
+                    result.state_changed if result is not None else "unknown", time.monotonic() - started)
+
+    def _publish(self, topic: str, payload: str, *, retain: bool):
+        info = self.client.publish(topic, payload, retain=retain)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            level = logging.DEBUG if info.rc == mqtt.MQTT_ERR_NO_CONN else logging.ERROR
+            logger.log(level, "MQTT publication not queued topic=%s rc=%s", topic, info.rc)
+        else:
+            logger.debug("MQTT publication queued topic=%s mid=%s retain=%s", topic, info.mid, retain)
+        return info
 
     def _publish_error(self, topic: str, error: str) -> None:
         payload = json.dumps({"topic": topic, "error": error})
-        self.client.publish(self._topic("errors"), payload, retain=False)
+        self._publish(self._topic("errors"), payload, retain=False)
 
     # -- state publication ---------------------------------------------------
 
@@ -251,37 +305,43 @@ class MQTTAdapter:
 
     def publish_event(self, event: ReceiverEvent) -> None:
         topic = self._state_topic(event.zone, event.source, event.field)
-        self.client.publish(topic, format_value(event.value), retain=True)
+        self._publish(topic, format_value(event.value), retain=True)
 
     def publish_connection_state(self, state: Any) -> None:
         """Publish the serial lifecycle state so consumers can tell when the
         retained values below are last-known rather than current."""
-        self._connection_state = format_value(state)
-        self.client.publish(
-            self._topic("connection"), self._connection_state, retain=True
-        )
+        value = format_value(state)
+        with self._connection_lock:
+            self._connection_state = value
+        self._publish(self._topic("connection"), value, retain=True)
 
     def _publish_snapshot(self) -> None:
-        if self._connection_state is not None:
-            self.client.publish(
-                self._topic("connection"), self._connection_state, retain=True
-            )
+        with self._connection_lock:
+            connection_state = self._connection_state
+        if connection_state is not None:
+            self._publish(self._topic("connection"), connection_state, retain=True)
         state = self.driver.state
+        count = 0
         for zone, zone_state in list(state.zones.items()):
-            self._publish_object(zone, None, zone_state)
+            count += self._publish_object(zone, None, zone_state)
         for source, source_state in list(state.sources.items()):
-            self._publish_object(None, source, source_state)
+            count += self._publish_object(None, source, source_state)
+        logger.info("MQTT retained snapshot attempted publications=%d", count)
 
-    def _publish_object(self, zone: str | None, source: str | None, obj: Any) -> None:
+    def _publish_object(self, zone: str | None, source: str | None, obj: Any) -> int:
+        count = 0
         for f in fields(obj):
             value = getattr(obj, f.name)
             if f.name == "extras":
                 for key, extra in list(value.items()):
                     topic = self._state_topic(zone, source, f"extras/{key}")
-                    self.client.publish(topic, format_value(extra), retain=True)
+                    self._publish(topic, format_value(extra), retain=True)
+                    count += 1
             elif not _is_unknown(value):
                 topic = self._state_topic(zone, source, f.name)
-                self.client.publish(topic, format_value(value), retain=True)
+                self._publish(topic, format_value(value), retain=True)
+                count += 1
+        return count
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -302,7 +362,7 @@ class MQTTAdapter:
     def stop(self) -> None:
         try:
             if self.client.is_connected():
-                info = self.client.publish(
+                info = self._publish(
                     self._topic("availability"), "offline", retain=True
                 )
                 info.wait_for_publish(timeout=2.0)

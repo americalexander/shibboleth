@@ -127,10 +127,23 @@ def parse_config(data: Any) -> AppConfig:
         reconnect_max_delay=max_delay,
     )
 
-    logging_section = _mapping(root.get("logging") or {}, "logging", {"level"})
+    logging_section = _mapping(root.get("logging") or {}, "logging", {"level", "loggers"})
     level = _string(logging_section.get("level", "INFO"), "logging.level").upper()
     if level not in LOG_LEVELS:
         raise ConfigError(f"logging.level must be one of: {', '.join(LOG_LEVELS)}")
+    overrides = logging_section.get("loggers", {})
+    if not isinstance(overrides, Mapping):
+        raise ConfigError("logging.loggers must be a mapping")
+    log_levels = {}
+    for name, value in overrides.items():
+        if not isinstance(name, str) or not (
+            name == "receiverctl" or name.startswith("receiverctl.")
+        ) or any(not part.isidentifier() for part in name.split(".")):
+            raise ConfigError("logging.loggers names must be receiverctl logger names")
+        override = _string(value, f"logging.loggers.{name}").upper()
+        if override not in LOG_LEVELS:
+            raise ConfigError(f"logging.loggers.{name} must be one of: {', '.join(LOG_LEVELS)}")
+        log_levels[name] = override
 
     return AppConfig(
         receiver_type=receiver_type,
@@ -138,6 +151,7 @@ def parse_config(data: Any) -> AppConfig:
         mqtt=mqtt_config,
         backoff=backoff,
         log_level=level,
+        log_levels=log_levels,
     )
 
 

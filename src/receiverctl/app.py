@@ -9,7 +9,8 @@ For testing or manual control, use the driver directly.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import logging
 
 from .lifecycle import BackoffConfig
 from .managed_driver import ManagedReceiverDriver
@@ -19,6 +20,8 @@ from .receiver.tx_sr706 import TXSR706Driver
 from .state import StateManager
 from .transport import PySerialTransport, SerialConfig
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -27,6 +30,7 @@ class AppConfig:
     mqtt: MQTTConfig
     backoff: BackoffConfig | None = None
     log_level: str = "INFO"
+    log_levels: dict[str, str] = field(default_factory=dict)
 
 
 class ReceiverApplication:
@@ -64,6 +68,7 @@ class ReceiverApplication:
 
     def start(self) -> None:
         """Start MQTT and the serial lifecycle; both run in background threads."""
+        logger.info("starting receiver application model=%s", self.driver.capabilities.model)
         self.mqtt.start()
         self.managed_driver.start()
 
@@ -71,4 +76,5 @@ class ReceiverApplication:
         """Stop the serial lifecycle, then MQTT (so the final state is published)."""
         self.managed_driver.stop()
         self.mqtt.stop()
+        logger.info("receiver application stopped")
 

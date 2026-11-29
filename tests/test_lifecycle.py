@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -96,6 +97,21 @@ def test_connection_lifecycle_error_tracking():
     lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
     
     assert lifecycle.last_error is error
+
+
+def test_recovery_logging_summarizes_failures_without_duplicate_errors(caplog):
+    from receiverctl.lifecycle import LifecycleContext
+
+    lifecycle = ConnectionLifecycle()
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(5):
+            lifecycle.transition_to(ConnectionState.OPENING_SERIAL)
+            with LifecycleContext(lifecycle, "open_serial"):
+                raise OSError("unavailable")
+        lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 3
+    assert "recovered_after_attempts=5" in caplog.text
 
 
 def test_connection_lifecycle_stop_signal():

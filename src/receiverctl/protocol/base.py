@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, TypeVar
 
 from ..contracts import SerialTransport
+
+logger = logging.getLogger(__name__)
 
 
 class ProtocolError(Exception):
@@ -189,14 +192,23 @@ class StreamProtocol(ABC):
                     data = self.transport.read(1)
                 except Exception as exc:
                     if not self._stop.is_set():
+                        logger.warning("%s serial read failed: %s", type(self).__name__, exc)
+                        logger.debug("serial read failure details", exc_info=True)
                         self._fail_pending(ProtocolError("serial read failed"))
                         self._emit_event(ProtocolEvent(message=exc, raw=exc))
                     return
                 if not data:
                     continue
-                self._feed(data)
+                try:
+                    self._feed(data)
+                except Exception as exc:
+                    logger.exception("%s reader dispatch failed", type(self).__name__)
+                    self._fail_pending(exc)
+                    self._emit_event(ProtocolEvent(message=exc, raw=exc))
+                    return
         finally:
             self._fail_pending(ProtocolError("protocol reader stopped"))
+            logger.debug("%s reader stopped requested=%s", type(self).__name__, self._stop.is_set())
 
     def _emit_event(self, event: ProtocolEvent) -> None:
         if self.event_sink is not None:

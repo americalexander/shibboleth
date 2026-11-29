@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import threading
+import logging
 
 from ..contracts import ReceiverDriver, ReceiverEvent
 from ..models import ReceiverCapabilities, ReceiverState, SourceState, ZoneState
+
+logger = logging.getLogger(__name__)
 
 
 class BaseReceiverDriver(ReceiverDriver):
@@ -49,8 +52,12 @@ class BaseReceiverDriver(ReceiverDriver):
         should typically call _invalidate_state() to mark state as uncertain.
         """
         with self._lock:
+            previous = (self._state.connected, self._state.ready)
             self._state.connected = value
             self._state.ready = value if ready is None else ready
+            current = (self._state.connected, self._state.ready)
+        if previous != current:
+            logger.info("receiver model=%s connected=%s ready=%s", self.capabilities.model, *current)
 
     def _invalidate_state(self) -> None:
         """Mark all zone/source state as "last known" rather than confirmed.
@@ -61,12 +68,15 @@ class BaseReceiverDriver(ReceiverDriver):
         connected=False means values are not current-confirmed.
         """
         with self._lock:
+            changed = self._state.connected or self._state.ready
             # State values remain; only connection/ready flags change.
             # The docstrings in ReceiverState, ZoneState, and SourceState
             # explain that when connected=False or ready=False, values are
             # "last known" rather than device-confirmed.
             self._state.connected = False
             self._state.ready = False
+        if changed:
+            logger.info("receiver model=%s state invalidated; values are last-known", self.capabilities.model)
 
     def _set_zone_field(self, zone: str, field: str, value) -> None:
         with self._lock:
@@ -91,5 +101,6 @@ class BaseReceiverDriver(ReceiverDriver):
         ))
 
     def _emit(self, event: ReceiverEvent) -> None:
+        logger.debug("observed state zone=%s source=%s field=%s", event.zone, event.source, event.field)
         if self._event_sink is not None:
             self._event_sink(event)

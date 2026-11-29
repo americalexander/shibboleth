@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import struct
 import threading
+import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
@@ -28,6 +30,9 @@ from .base import (
     StreamProtocol,
     TransactionRegistry,
 )
+
+logger = logging.getLogger(__name__)
+wire_logger = logging.getLogger(__name__ + ".wire")
 
 
 SYNC = 0xA4
@@ -164,6 +169,7 @@ class SSPStreamParser:
             # A literal SYNC always begins a new frame, even if the previous
             # frame was incomplete, per SSP's stream resynchronization rule.
             if b == SYNC:
+                logger.debug("SSP parser resynchronized discarded_bytes=%d", len(self._buffer))
                 self._buffer = bytearray([SYNC])
                 self._escape = False
                 continue
@@ -171,6 +177,7 @@ class SSPStreamParser:
             self._buffer.append(b)
             if self._escape:
                 if b not in (ESC, 0x53):
+                    logger.warning("SSP parser discarded invalid escape code=0x%02x", b)
                     self._buffer.clear()
                     self._escape = False
                     continue
@@ -181,7 +188,7 @@ class SSPStreamParser:
             # Decode enough of the stream to know the unstuffed payload length.
             try:
                 candidate = byte_destuff(bytes(self._buffer))
-            except ProtocolMessageError:
+            except ProtocolMessageError as error:
                 # Incomplete escape sequences are normal. Other invalid escape
                 # sequences are discarded and the next SYNC will resynchronize.
                 if self._escape:
@@ -197,7 +204,7 @@ class SSPStreamParser:
                     except ProtocolMessageError:
                         # Bad structural frame: discard and wait for the next
                         # SYNC rather than poisoning the stream.
-                        pass
+                        logger.warning("SSP parser discarded malformed frame: %s", error)
                     self._buffer.clear()
                     self._escape = False
                 elif len(candidate) > expected:
@@ -264,8 +271,27 @@ class SSPLink(StreamProtocol):
         """Compatibility helper: send one MSG without waiting for a response."""
         seq = self.next_seq()
         frame = SSPFrame(self.proto, self.modid, seq, LinkOp.MSG, payload)
+        self._log_frame("TX", frame)
         self.transport.write(frame.encode())
         return seq
+
+    @staticmethod
+    def _log_frame(direction: str, frame: SSPFrame) -> None:
+        opcode = struct.unpack(">H", frame.payload[:2])[0] if len(frame.payload) >= 2 else None
+        logger.debug("SSP %s proto=%02x module=%02x seq=%02x link=%s opcode=%s bytes=%d",
+                     direction, frame.proto, frame.modid, frame.seq, frame.linkop.name,
+                     f"{opcode:04x}" if opcode is not None else "-", len(frame.payload))
+        if wire_logger.isEnabledFor(logging.DEBUG):
+            # Responses/notifications can contain identity and song text.
+            safe = direction == "TX" and (not frame.payload or (
+                opcode is not None
+                and (0x4000 <= opcode < 0x8000 or opcode in {
+                    2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 20, 23, 24, 25, 26, 27, 28, 32, 34, 35, 36,
+                })
+            ))
+            wire_logger.debug("SSP %s wire=%s payload_bytes=%d", direction,
+                              frame.encode()[:64].hex() if safe else "<payload redacted>",
+                              len(frame.payload))
 
     def transact(
         self,
@@ -294,7 +320,9 @@ class SSPLink(StreamProtocol):
             # our SEQ; serialized SSP responses match module and opcode.
             identity = (self.proto, self.modid, expected)
             transaction = self._pending.create(identity)
+            started = time.monotonic()
             try:
+                self._log_frame("TX", frame)
                 for attempt in range(self.MAX_RETRANSMISSIONS + 1):
                     link_identity = (self.proto, self.modid, seq, "link")
                     link_transaction = self._link_pending_registry.create(link_identity)
@@ -302,7 +330,11 @@ class SSPLink(StreamProtocol):
                         self.transport.write(frame.encode())
                         link_frame = link_transaction.wait(self.ACK_TIMEOUT)
                     except ProtocolTimeout:
+                        logger.debug("SSP ACK timeout module=%02x seq=%02x attempt=%d/%d",
+                                     self.modid, seq, attempt + 1, self.MAX_RETRANSMISSIONS + 1)
                         if attempt >= self.MAX_RETRANSMISSIONS:
+                            logger.warning("SSP ACK retries exhausted module=%02x seq=%02x attempts=%d",
+                                           self.modid, seq, attempt + 1)
                             raise
                         continue
                     finally:
@@ -311,19 +343,29 @@ class SSPLink(StreamProtocol):
                     if link_frame.linkop == LinkOp.ACK:
                         break
                     if link_frame.linkop == LinkOp.NACKBUSY:
+                        logger.debug("SSP NACKBUSY module=%02x seq=%02x retry_delay=%.3fs",
+                                     self.modid, seq, self.BUSY_RETRY_DELAY)
                         if attempt >= self.MAX_RETRANSMISSIONS:
+                            logger.warning("SSP busy retries exhausted module=%02x seq=%02x", self.modid, seq)
                             raise ProtocolError("SSP peer remained busy after retries")
                         time.sleep(self.BUSY_RETRY_DELAY)
                         continue
                     if link_frame.linkop == LinkOp.NACKSUM:
+                        logger.debug("SSP NACKSUM module=%02x seq=%02x resending", self.modid, seq)
                         if attempt >= self.MAX_RETRANSMISSIONS:
+                            logger.warning("SSP checksum retries exhausted module=%02x seq=%02x", self.modid, seq)
                             raise ProtocolError("SSP checksum rejected after retries")
                         continue
                     raise ProtocolError(f"unexpected SSP link response: {link_frame.linkop!r}")
                 else:
                     raise ProtocolTimeout("SSP link transaction timed out")
 
-                response = transaction.wait(timeout)
+                try:
+                    response = transaction.wait(timeout)
+                except ProtocolTimeout:
+                    logger.warning("SSP response timeout module=%02x opcode=%04x timeout=%.3fs",
+                                   self.modid, expected, timeout)
+                    raise
                 if response_opcode is not None:
                     if len(response.payload) < 2:
                         raise ProtocolMessageError("short SSP response payload")
@@ -333,7 +375,13 @@ class SSPLink(StreamProtocol):
                             f"unexpected SSP response opcode 0x{actual:04x}; "
                             f"expected 0x{response_opcode:04x}"
                         )
+                logger.debug("SSP transaction completed module=%02x opcode=%04x elapsed=%.3fs",
+                             self.modid, expected, time.monotonic() - started)
                 return response.payload
+            except ProtocolError:
+                logger.debug("SSP transaction failed module=%02x opcode=%04x elapsed=%.3fs",
+                             self.modid, expected, time.monotonic() - started, exc_info=True)
+                raise
             finally:
                 self._pending.pop(identity)
 
@@ -347,10 +395,13 @@ class SSPLink(StreamProtocol):
 
     def _feed(self, data: bytes) -> None:
         for frame in self._parser.feed(data):
+            self._log_frame("RX", frame)
             if frame.proto != self.proto:
+                logger.debug("SSP ignored protocol=%02x expected=%02x", frame.proto, self.proto)
                 continue
             if frame.linkop in {LinkOp.ACK, LinkOp.NACKBUSY, LinkOp.NACKSUM, LinkOp.NACK}:
                 if not frame.checksum_valid or frame.payload:
+                    logger.debug("SSP ignored invalid ACK/NACK module=%02x seq=%02x", frame.modid, frame.seq)
                     continue
                 # ACK/NACK frames are correlated using the full SSP wire
                 # identity.  A matching SEQ from another module must never
@@ -363,6 +414,7 @@ class SSPLink(StreamProtocol):
                 continue
 
             if not frame.checksum_valid:
+                logger.warning("SSP checksum rejected module=%02x seq=%02x", frame.modid, frame.seq)
                 if not self._reply(
                     SSPFrame(self.proto, frame.modid, frame.seq, LinkOp.NACKSUM).encode()
                 ):
@@ -378,6 +430,7 @@ class SSPLink(StreamProtocol):
             ).encode()
             previous = self._recent_incoming.get(identity)
             if previous is not None and previous[0] == frame.payload:
+                logger.debug("SSP duplicate suppressed module=%02x seq=%02x replaying ACK", frame.modid, frame.seq)
                 if not self._reply(previous[1]):
                     return
                 self._recent_incoming.move_to_end(identity)
@@ -395,17 +448,21 @@ class SSPLink(StreamProtocol):
                 self._recent_incoming.popitem(last=False)
 
             if frame.payload and _is_put(frame.payload):
+                logger.debug("SSP dispatching unsolicited update module=%02x seq=%02x", frame.modid, frame.seq)
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
             elif len(frame.payload) >= 2 and self._pending.complete(
                 (frame.proto, frame.modid, struct.unpack(">H", frame.payload[:2])[0]), frame
             ):
-                pass
+                logger.debug("SSP matched response module=%02x seq=%02x", frame.modid, frame.seq)
             else:
                 self._emit_event(ProtocolEvent(message=frame, raw=frame.payload))
 
     def _reply(self, data: bytes) -> bool:
         try:
             self.transport.write(data)
+            logger.debug("SSP link reply transmitted bytes=%d", len(data))
+            if wire_logger.isEnabledFor(logging.DEBUG):
+                wire_logger.debug("SSP TX link reply wire=%s", data[:64].hex())
         except Exception as error:
             self._fail_pending(error)
             self._emit_event(ProtocolEvent(message=error, raw=error))

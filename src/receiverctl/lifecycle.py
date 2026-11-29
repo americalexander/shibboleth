@@ -145,19 +145,31 @@ class ConnectionLifecycle:
                 self._attempt += 1
 
             if new_state == ConnectionState.OPERATIONAL:
+                recovered_attempts = self._attempt
                 self._attempt = 0
+            else:
+                recovered_attempts = 0
+            attempt = self._attempt
+            delay = self.backoff_config.next_delay(attempt - 1) if new_state == ConnectionState.BACKOFF else 0
 
             listeners = self._state_listeners.copy()
 
-        logger.info(f"connection state: {old_state} → {new_state}")
         if error:
-            logger.error(f"  error: {error}")
+            # Log each failure at DEBUG, but summarize persistent recovery
+            # failures at attempts 1, 2, 4, 8, ... without mutable log counters.
+            level = logging.WARNING if attempt <= 1 or attempt & (attempt - 1) == 0 else logging.DEBUG
+            logger.log(level, "connection %s -> %s attempt=%d retry_delay=%.3fs error=%s",
+                       old_state.value, new_state.value, attempt, delay, error)
+        else:
+            logger.debug("connection state: %s -> %s attempt=%d", old_state.value, new_state.value, attempt)
+        if new_state == ConnectionState.OPERATIONAL:
+            logger.info("receiver operational recovered_after_attempts=%d", recovered_attempts)
 
         for listener in listeners:
             try:
                 listener(new_state)
-            except Exception as e:
-                logger.exception(f"error in state listener: {e}")
+            except Exception:
+                logger.exception("error in state listener")
 
     def get_backoff_delay(self) -> float:
         """Calculate current backoff delay in seconds."""
@@ -201,7 +213,8 @@ class LifecycleContext:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if exc_type is not None:
-            logger.error(f"{self.operation} failed: {exc_val}")
+            logger.debug("lifecycle operation=%s failed", self.operation,
+                         exc_info=(exc_type, exc_val, exc_tb))
             self.lifecycle.transition_to(
                 ConnectionState.BACKOFF,
                 error=exc_val if isinstance(exc_val, Exception) else None,
@@ -209,7 +222,7 @@ class LifecycleContext:
             return True  # Suppress exception
 
         if not self._succeeded:
-            logger.error(f"{self.operation} did not confirm success")
+            logger.debug("lifecycle operation=%s did not confirm success", self.operation)
             self.lifecycle.transition_to(
                 ConnectionState.BACKOFF,
                 error=RuntimeError(f"{self.operation} incomplete"),

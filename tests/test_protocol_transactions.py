@@ -1,6 +1,7 @@
 import queue
 import threading
 import time
+import logging
 
 from receiverctl.protocol.iscp import ISCPMessage, ISCPProtocol
 from receiverctl.protocol.ssp import LinkOp, SSPFrame, SSPLink, SSPStreamParser
@@ -94,7 +95,7 @@ def test_ssp_transaction_handles_ack_response_and_put_event():
         link.stop()
 
 
-def test_ssp_transaction_retries_after_timeout():
+def test_ssp_transaction_retries_after_timeout(caplog):
     attempts = []
 
     def on_write(data, transport):
@@ -111,10 +112,13 @@ def test_ssp_transaction_retries_after_timeout():
 
     transport = FakeTransport(on_write)
     link = SSPLink(transport)
+    caplog.set_level(logging.DEBUG, logger="receiverctl.protocol.ssp")
     link.start()
     try:
         assert link.transact(b"\x00\x02\x00", response_opcode=0x2002) == b"\x20\x02\x00\x00"
         assert attempts == [1, 1]
+        assert "SSP ACK timeout" in caplog.text
+        assert "SSP transaction completed" in caplog.text
     finally:
         link.stop()
 
@@ -220,6 +224,44 @@ def test_ssp_ack_write_failure_is_reported_not_silenced():
     link = SSPLink(transport, error_sink=errors.append)
     link._feed(SSPFrame(3, 0, 77, LinkOp.MSG, b"\x80\x00\x00").encode())
     assert len(errors) == 1 and isinstance(errors[0], OSError)
+
+
+def test_iscp_reader_parse_failure_is_logged_and_invalidates_state(caplog):
+    from receiverctl.receiver.tx_sr706 import TXSR706Driver
+
+    transport = FakeTransport()
+    driver = TXSR706Driver(transport)
+    failed = threading.Event()
+    original = driver._link_failed
+
+    def failure(error):
+        original(error)
+        failed.set()
+
+    driver.protocol._error_sink = failure
+    driver.start()
+    try:
+        with caplog.at_level(logging.ERROR):
+            transport.inject(b"!1MVL\xff\r")
+            assert failed.wait(1)
+        assert "ISCPProtocol reader dispatch failed" in caplog.text
+        assert not driver.state.connected
+    finally:
+        driver.stop()
+
+
+def test_protocol_debug_logging_redacts_received_metadata(caplog):
+    from receiverctl.protocol.iscp import ISCPMessage
+
+    transport = FakeTransport()
+    transport.open()
+    ssp = SSPLink(transport)
+    iscp = ISCPProtocol(transport)
+    with caplog.at_level(logging.DEBUG):
+        ssp._feed(SSPFrame(3, 0, 77, LinkOp.MSG, b"\x80\x01\x2a\x01\x02\x0cprivate-song").encode())
+        iscp._feed(ISCPMessage("XTI", "private-song").encode())
+    assert "private-song" not in caplog.text
+    assert "SSP RX" in caplog.text and "ISCP RX" in caplog.text
 
 
 def test_iscp_transaction_dispatches_unrelated_notification():

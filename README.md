@@ -495,6 +495,9 @@ TX-SR706:
 
     logging:
       level: INFO
+      loggers:
+        receiverctl.protocol.ssp: DEBUG
+        receiverctl.protocol.iscp: DEBUG
 
 SR-H1000:
 
@@ -509,6 +512,57 @@ SR-H1000:
 
 Unknown keys are rejected, so a typo fails at startup instead of silently using
 a default. Invalid configuration exits with status 2.
+
+### Logging
+
+`logging.level` defaults to `INFO` and accepts `DEBUG`, `INFO`, `WARNING`,
+`ERROR`, or `CRITICAL`. Optional `logging.loggers` overrides named
+`receiverctl` loggers and their children; logger names and levels are validated
+at startup.
+
+| Level | Events |
+|-------|--------|
+| INFO | Application and connection lifecycle, readiness, command outcomes, tune completion, reconnect snapshot summaries |
+| WARNING | Recoverable connection failures, rejected commands, malformed/checksum-invalid frames, exhausted protocol retries |
+| ERROR | Unexpected reader/callback failures, failed subscriptions/publications, confirmed commands whose state readback failed |
+| CRITICAL | Fatal lifecycle-runner failures |
+| DEBUG | Decoded commands/status, ACK/NACK/retry attempts, response matching, duplicate suppression, resynchronization, transaction timings, state field names and publication queue status |
+
+For protocol diagnosis without application DEBUG noise:
+
+```yaml
+logging:
+  level: INFO
+  loggers:
+    receiverctl.protocol.ssp: DEBUG
+    receiverctl.protocol.iscp: DEBUG
+    receiverctl.mqtt.paho: WARNING
+```
+
+Wire loggers (`receiverctl.protocol.ssp.wire` and
+`receiverctl.protocol.iscp.wire`) default to `WARNING`, even when the general
+level is DEBUG. Explicitly set either to DEBUG to enable bounded (64-byte)
+hex dumps of safe outgoing commands/link replies. Received payloads and
+unknown/sensitive command parameters are redacted; decoded public control
+values are available at protocol DEBUG. Credentials, command payload text,
+and full state/metadata snapshots are not logged. Serial reads are not logged
+byte by byte.
+
+The standalone CLI uses a thread-safe `QueueHandler`/`QueueListener`, so
+console I/O runs on a logging thread rather than the serial reader or Paho
+callback. Records retain the originating thread name. The logging queue is
+unbounded to avoid silently dropping diagnostic records; sustained DEBUG
+output therefore requires an output sink that can keep up. Shutdown drains
+the queue after application workers stop and restores logger settings.
+Existing handlers supplied by an embedding application are preserved; such
+applications are responsible for their own handler performance.
+
+Retry counters and connection-log context are captured under locks; repeated
+serial/MQTT connection failures are summarized at attempts 1, 2, 4, 8, ...
+with intervening failures at DEBUG. Each protocol transaction has local
+timing/context rather than shared mutable diagnostic state. MQTT logs
+distinguish queued publications and QoS-0 network transmission from broker
+acknowledgement or downstream delivery.
 
 ### MQTT behaviour
 

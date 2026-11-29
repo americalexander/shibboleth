@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 from dataclasses import dataclass
 
 import serial
 
 from .contracts import SerialTransport
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -51,12 +54,14 @@ class PySerialTransport(SerialTransport):
                 rtscts=False,
                 dsrdtr=False,
             )
+            logger.debug("serial opened device=%s baudrate=%d", self.config.device, self.config.baudrate)
 
     def close(self) -> None:
         with self._lock:
             if self._serial is not None:
                 self._serial.close()
                 self._serial = None
+                logger.debug("serial closed device=%s", self.config.device)
 
     def write(self, data: bytes) -> None:
         with self._lock:

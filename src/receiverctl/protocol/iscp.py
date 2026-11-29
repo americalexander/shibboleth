@@ -9,6 +9,8 @@ unsolicited notifications when state changes.
 from __future__ import annotations
 
 import threading
+import logging
+import time
 from dataclasses import dataclass
 from typing import Callable, Final
 
@@ -25,6 +27,8 @@ from .base import (
 CR: Final[bytes] = b"\r"
 LF: Final[bytes] = b"\n"
 EOF: Final[bytes] = b"\x1a"
+logger = logging.getLogger(__name__)
+wire_logger = logging.getLogger(__name__ + ".wire")
 
 
 @dataclass(frozen=True)
@@ -117,12 +121,15 @@ class ISCPProtocol(StreamProtocol):
         tx_terminator: bytes = CR,
         response_terminators: tuple[bytes, ...] = (CR, LF, b"\r\n", EOF),
         event_sink: Callable[[ISCPMessage], None] | None = None,
+        error_sink: Callable[[BaseException], None] | None = None,
     ) -> None:
         super().__init__(transport, self._protocol_event)
         self.tx_terminator = tx_terminator
         self.parser = ISCPParser(response_terminators)
         self._event_sink = event_sink
+        self._error_sink = error_sink
         self._tx_lock = threading.Lock()
+        self._response_lock = threading.RLock()
         self._pending: TransactionRegistry[str, ISCPMessage] = TransactionRegistry()
         self._pending_key = "request"
         self._expected_command: tuple[str, str] | None = None
@@ -134,7 +141,29 @@ class ISCPProtocol(StreamProtocol):
     def send(self, command: str, parameter: str = "") -> None:
         """Send a command without waiting for its status response."""
         with self._tx_lock:
+            self._log_message("TX", ISCPMessage(command, parameter))
             self.transport.write(self.encode(command, parameter))
+
+    @staticmethod
+    def _log_message(direction: str, message: ISCPMessage) -> None:
+        safe_parameter = (
+            message.parameter in {"QSTN", "UP", "DOWN", "TG", "N/A"}
+            or (len(message.parameter) <= 5 and message.parameter
+                and all(c in "0123456789ABCDEF+-" for c in message.parameter))
+        )
+        public_status = message.command in {
+            "PWR", "AMT", "MVL", "SLI", "TUN", "PRS", "LMD",
+            "ZPW", "ZMT", "ZVL", "SLZ", "TUZ", "PRZ", "SLP",
+            "SWL", "CTL", "DIF", "DIM", "SLA", "RES", "LTN", "RAS", "XCH",
+        }
+        logger.debug("ISCP %s unit=%s command=%s parameter=%s parameter_bytes=%d",
+                     direction, message.unit_type, message.command,
+                     message.parameter if safe_parameter and public_status else "<redacted>",
+                     len(message.parameter))
+        if wire_logger.isEnabledFor(logging.DEBUG):
+            safe = direction == "TX" and safe_parameter and public_status
+            wire_logger.debug("ISCP %s wire=%s", direction,
+                              message.encode()[:64].hex() if safe else "<parameter redacted>")
 
     def transact(
         self,
@@ -161,22 +190,35 @@ class ISCPProtocol(StreamProtocol):
         """
         with self._tx_lock:
             transaction = self._pending.create(self._pending_key)
-            self._expected_command = (command, "1")
-            self._expected_parameter = expected_parameter
+            with self._response_lock:
+                self._expected_command = (command, "1")
+                self._expected_parameter = expected_parameter
+            started = time.monotonic()
             try:
+                self._log_message("TX", ISCPMessage(command, parameter))
                 self.transport.write(self.encode(command, parameter))
-                return transaction.wait(timeout)
+                response = transaction.wait(timeout)
+                logger.debug("ISCP transaction completed command=%s elapsed=%.3fs",
+                             command, time.monotonic() - started)
+                return response
+            except ProtocolTimeout:
+                logger.warning("ISCP response timeout command=%s timeout=%.3fs", command, timeout)
+                raise
             finally:
-                self._expected_command = None
-                self._expected_parameter = None
+                with self._response_lock:
+                    self._expected_command = None
+                    self._expected_parameter = None
                 self._pending.pop(self._pending_key)
 
     def _feed(self, data: bytes) -> None:
         for message in self.parser.feed(data):
-            expected = self._expected_command
-            if expected is not None and self._is_matching_response(message):
-                if self._pending.complete(self._pending_key, message):
-                    continue
+            self._log_message("RX", message)
+            with self._response_lock:
+                if self._is_matching_response(message):
+                    if self._pending.complete(self._pending_key, message):
+                        logger.debug("ISCP matched response command=%s", message.command)
+                        continue
+            logger.debug("ISCP dispatching unsolicited/unmatched status command=%s", message.command)
             self._emit_event(ProtocolEvent(message=message, raw=message))
 
     def _is_matching_response(self, message: ISCPMessage) -> bool:
@@ -194,6 +236,8 @@ class ISCPProtocol(StreamProtocol):
     def _protocol_event(self, event: ProtocolEvent) -> None:
         if self._event_sink is not None and isinstance(event.message, ISCPMessage):
             self._event_sink(event.message)
+        elif self._error_sink is not None and isinstance(event.message, BaseException):
+            self._error_sink(event.message)
 
     def _fail_pending(self, error: BaseException) -> None:
         self._pending.fail_all(error)

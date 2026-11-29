@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from receiverctl.models import PowerState, ReceiverState, ZoneState
 from receiverctl.mqtt import MQTTAdapter, MQTTConfig
@@ -33,6 +35,8 @@ class FakeDriver:
 def make(driver=None):
     adapter = MQTTAdapter(MQTTConfig(host="h"), driver or FakeDriver(), lambda e: None)
     adapter.client = MagicMock()
+    adapter.client.subscribe.return_value = (0, 1)
+    adapter.client.publish.return_value.rc = 0
     return adapter
 
 
@@ -135,3 +139,38 @@ def test_connect_subscribes_and_republishes_snapshot():
     assert published["receiver/main/power/state"] == "on"
     assert published["receiver/main/volume/state"] == "50.0"
     assert "receiver/main/mute/state" not in published
+
+
+def test_logging_does_not_include_credentials_payload_or_snapshot_values(caplog):
+    a = MQTTAdapter(MQTTConfig(host="h", username="private-user", password="private-password"),
+                    FakeDriver(), lambda e: None)
+    a.client = MagicMock()
+    a.client.publish.return_value.rc = 0
+    with caplog.at_level(logging.DEBUG):
+        send(a, "receiver/main/volume/set", "private-command-payload")
+        a.driver.state = ReceiverState()
+        a.driver.state.zones["main"] = ZoneState(extras={"metadata": "private-song-title"})
+        a._publish_snapshot()
+    assert "private-user" not in caplog.text
+    assert "private-password" not in caplog.text
+    assert "private-command-payload" not in caplog.text
+    assert "private-song-title" not in caplog.text
+
+
+def test_mqtt_failure_summary_counter_is_thread_safe(caplog):
+    a = make()
+    with caplog.at_level(logging.DEBUG):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: a._on_connect_fail(a.client, None), range(20)))
+    records = [record for record in caplog.records if "MQTT connection failed" in record.message]
+    assert len(records) == 20
+    assert len([r for r in records if r.levelno == logging.WARNING]) == 5
+    assert a._connect_failures == 20
+
+
+def test_publication_queue_failure_is_logged(caplog):
+    a = make()
+    a.client.publish.return_value.rc = 3
+    with caplog.at_level(logging.ERROR):
+        a.publish_connection_state("operational")
+    assert "publication not queued" in caplog.text
