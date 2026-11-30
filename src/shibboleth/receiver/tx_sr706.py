@@ -105,11 +105,13 @@ class TXSR706Driver(BaseReceiverDriver):
 
     def start(self) -> None:
         self.protocol.start()
-        self._set_connected(True)
+        self._set_connected(True, False)
 
     def stop(self) -> None:
-        self.protocol.stop()
-        self._invalidate_state()
+        try:
+            self.protocol.stop()
+        finally:
+            self._invalidate_state()
 
     def _command(
         self, command: str, parameter: str, *, echo: bool = True
@@ -487,6 +489,17 @@ class TXSR706Driver(BaseReceiverDriver):
                 value = parameter
         except (ValueError, KeyError) as exc:
             raise ProtocolMessageError(f"invalid {command} status: {parameter!r}") from exc
+
+        if (
+            field == "power"
+            and value == PowerState.ON
+            and self.state.zones[zone].power == PowerState.OFF
+        ):
+            with self._lock:
+                self._initialization_epoch += 1
+                epoch = self._initialization_epoch
+            self._set_connected(True, False)
+            logger.info("TX-SR706 initialization epoch=%d started after power-up", epoch)
 
         if field is not None:
             changed = getattr(self.state.zones[zone], field) != value

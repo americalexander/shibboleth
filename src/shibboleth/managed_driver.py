@@ -56,26 +56,69 @@ class ManagedReceiverDriver:
         self.lifecycle = ConnectionLifecycle(backoff_config=backoff_config)
         self.health_check_config = health_check_config or HealthCheckConfig()
         self._last_health_success: float | None = None
+        self._operational_epoch: int | None = None
         self._runner_thread: threading.Thread | None = None
 
     def start(self) -> None:
         """Start the lifecycle runner in a background thread."""
         if self._runner_thread is not None:
             raise RuntimeError("lifecycle already running")
+        if self.lifecycle.should_stop():
+            raise RuntimeError("a stopped lifecycle runner cannot be restarted")
 
-        self._runner_thread = threading.Thread(
+        runner = threading.Thread(
             target=self._run_lifecycle,
             name="receiver-lifecycle",
             daemon=False,
         )
-        self._runner_thread.start()
+        self._runner_thread = runner
+        try:
+            runner.start()
+        except Exception:
+            self._runner_thread = None
+            raise
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the lifecycle worker is alive."""
+        return self._runner_thread is not None and self._runner_thread.is_alive()
 
     def stop(self) -> None:
-        """Stop the lifecycle and wait for clean shutdown."""
+        """Stop receiver I/O, unblock lifecycle work, and join the runner."""
         self.lifecycle.request_stop()
-        if self._runner_thread is not None:
-            self._runner_thread.join(timeout=5.0)
+        errors: list[Exception] = []
+        try:
+            self.driver.stop()
+        except Exception as error:
+            errors.append(error)
+            logger.exception("error stopping receiver driver")
+        try:
+            self.transport.close()
+        except Exception as error:
+            errors.append(error)
+            logger.exception("error closing receiver transport")
+
+        runner = self._runner_thread
+        if runner is not None and runner is not threading.current_thread():
+            runner.join(timeout=5.0)
+            if runner.is_alive():
+                logger.warning("receiver lifecycle thread is still active; retrying shutdown")
+                try:
+                    self.driver.stop()
+                except Exception as error:
+                    errors.append(error)
+                    logger.exception("error retrying receiver driver shutdown")
+                try:
+                    self.transport.close()
+                except Exception as error:
+                    errors.append(error)
+                    logger.exception("error retrying receiver transport close")
+                runner.join(timeout=5.0)
+            if runner.is_alive():
+                raise TimeoutError("receiver lifecycle thread did not stop within 10 seconds")
             self._runner_thread = None
+        if errors:
+            raise RuntimeError("receiver shutdown completed with errors") from errors[0]
 
     def _run_lifecycle(self) -> None:
         """Main lifecycle loop (runs in background thread)."""
@@ -83,27 +126,38 @@ class ManagedReceiverDriver:
             self.lifecycle.transition_to(ConnectionState.DISCONNECTED)
 
             while not self.lifecycle.should_stop():
-                state = self.lifecycle.state
+                try:
+                    state = self.lifecycle.state
 
-                if state == ConnectionState.DISCONNECTED:
-                    self._handle_disconnected()
-                elif state == ConnectionState.OPENING_SERIAL:
-                    self._handle_opening_serial()
-                elif state == ConnectionState.PROTOCOL_INIT:
-                    self._handle_protocol_init()
-                elif state == ConnectionState.WAITING_READY:
-                    self._handle_waiting_ready()
-                elif state == ConnectionState.QUERY_STATE:
-                    self._handle_query_state()
-                elif state == ConnectionState.OPERATIONAL:
-                    self._handle_operational()
-                elif state == ConnectionState.BACKOFF:
-                    self._handle_backoff()
-                elif state == ConnectionState.RECONNECT:
-                    self._handle_reconnect()
-                else:
-                    logger.warning("unhandled state: %s", state)
-                    time.sleep(0.1)
+                    if state == ConnectionState.DISCONNECTED:
+                        self._handle_disconnected()
+                    elif state == ConnectionState.OPENING_SERIAL:
+                        self._handle_opening_serial()
+                    elif state == ConnectionState.PROTOCOL_INIT:
+                        self._handle_protocol_init()
+                    elif state == ConnectionState.WAITING_READY:
+                        self._handle_waiting_ready()
+                    elif state == ConnectionState.QUERY_STATE:
+                        self._handle_query_state()
+                    elif state == ConnectionState.OPERATIONAL:
+                        self._handle_operational()
+                    elif state == ConnectionState.BACKOFF:
+                        self._handle_backoff()
+                    elif state == ConnectionState.RECONNECT:
+                        self._handle_reconnect()
+                    else:
+                        logger.warning("unhandled state: %s", state)
+                        time.sleep(0.1)
+                except Exception as error:
+                    logger.exception("lifecycle operation failed; scheduling recovery")
+                    if self.lifecycle.should_stop():
+                        break
+                    self._last_health_success = None
+                    try:
+                        self.driver.invalidate_state()
+                    except Exception:
+                        logger.exception("failed to invalidate receiver after lifecycle error")
+                    self.lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
 
         except Exception:
             logger.critical("fatal error in lifecycle loop", exc_info=True)
@@ -126,6 +180,8 @@ class ManagedReceiverDriver:
 
     def _handle_opening_serial(self) -> None:
         """OPENING_SERIAL: Attempt to open the serial port."""
+        if self.lifecycle.should_stop():
+            return
         with LifecycleContext(self.lifecycle, "open_serial") as ctx:
             if self.transport.is_open:
                 logger.debug("serial port already open")
@@ -134,6 +190,9 @@ class ManagedReceiverDriver:
                 if not self.transport.is_open:
                     raise RuntimeError("transport.open() succeeded but port not open")
                 logger.info("serial port opened")
+            if self.lifecycle.should_stop():
+                ctx.success()
+                return
             ctx.success()
         
         if self.lifecycle.state == ConnectionState.OPENING_SERIAL:
@@ -142,8 +201,13 @@ class ManagedReceiverDriver:
 
     def _handle_protocol_init(self) -> None:
         """PROTOCOL_INIT: Start the driver protocol."""
+        if self.lifecycle.should_stop():
+            return
         with LifecycleContext(self.lifecycle, "protocol_init") as ctx:
             self.driver.start()
+            if self.lifecycle.should_stop():
+                ctx.success()
+                return
             logger.debug("driver protocol started")
             ctx.success()
         
@@ -158,8 +222,8 @@ class ManagedReceiverDriver:
         or may require waiting for specific protocol messages (e.g., SSP
         PutModuleReady status=0).
         """
-        # Driver reports readiness via state.ready flag
-        # Poll for a reasonable timeout
+        # Protocol readiness allows a refresh; state.ready stays false until
+        # that refresh completes for the current initialization epoch.
         timeout = 45.0  # Match SR-H1000 READY_TIMEOUT
         deadline = time.monotonic() + timeout
 
@@ -168,7 +232,7 @@ class ManagedReceiverDriver:
                 return
 
             state = self.driver.state
-            if state.connected and state.ready:
+            if state.connected and self.driver.initialization_complete:
                 logger.info("device is ready")
                 self.lifecycle.transition_to(ConnectionState.QUERY_STATE)
                 return
@@ -182,13 +246,29 @@ class ManagedReceiverDriver:
 
     def _handle_query_state(self) -> None:
         """QUERY_STATE: Query initial device state."""
+        if self.lifecycle.should_stop():
+            return
+        epoch = self.driver.initialization_epoch
         with LifecycleContext(self.lifecycle, "query_state") as ctx:
+            state = self.driver.state
+            if not state.connected or not self.driver.initialization_complete:
+                raise RuntimeError("receiver protocol is not initialized for state refresh")
             self.driver.query_all()
+            state = self.driver.state
+            if not state.connected or not self.driver.initialization_complete:
+                raise RuntimeError("receiver became uninitialized during state refresh")
+            if self.driver.initialization_epoch != epoch:
+                raise RuntimeError("receiver initialization changed during state refresh")
+            self.driver.complete_initialization(epoch)
+            state = self.driver.state
+            if not state.connected or not state.ready:
+                raise RuntimeError("receiver state refresh did not complete")
             logger.info("initial device state queried")
             ctx.success()
         
         if self.lifecycle.state == ConnectionState.QUERY_STATE:
             # Context succeeded, device is operational
+            self._operational_epoch = epoch
             self._last_health_success = time.monotonic()
             self.lifecycle.transition_to(ConnectionState.OPERATIONAL)
 
@@ -204,6 +284,20 @@ class ManagedReceiverDriver:
             return
 
         state = self.driver.state
+        epoch = self.driver.initialization_epoch
+        if self._operational_epoch is not None and epoch != self._operational_epoch:
+            self._operational_epoch = epoch
+            self._last_health_success = None
+            if not state.connected:
+                self._fail_health_check(RuntimeError(
+                    "receiver disconnected during protocol reinitialization"
+                ))
+            elif self.driver.initialization_complete:
+                self.lifecycle.transition_to(ConnectionState.QUERY_STATE)
+            else:
+                self.lifecycle.transition_to(ConnectionState.WAITING_READY)
+            return
+
         if not state.connected or not state.ready:
             self._fail_health_check(RuntimeError("driver lost connection"))
             return

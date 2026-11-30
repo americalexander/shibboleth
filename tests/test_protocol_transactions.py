@@ -373,7 +373,8 @@ def test_sr_h1000_waits_for_module_ready_and_handles_command_response():
     driver.start()
     try:
         assert driver.state.connected is True
-        assert driver.state.ready is True
+        assert driver.state.ready is False
+        assert driver.initialization_complete is True
         result = driver.set_source_power("sirius", True)
         assert result.accepted is True
         assert driver.state.sources["sirius"].power.value == "on"

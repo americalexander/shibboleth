@@ -180,3 +180,16 @@ def test_state_manager_rejects_events_for_unknown_state_fields(application):
         application.state.apply(
             ReceiverEvent(zone=None, source="sirius", field="missing", value=1)
         )
+
+
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+def test_application_always_stops_mqtt_when_receiver_shutdown_fails(application):
+    application.managed_driver.stop = MagicMock(
+        side_effect=RuntimeError("receiver worker did not stop")
+    )
+    application.mqtt.stop = MagicMock()
+
+    with pytest.raises(RuntimeError, match="receiver worker did not stop"):
+        application.stop()
+
+    application.mqtt.stop.assert_called_once_with()

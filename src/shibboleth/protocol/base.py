@@ -179,11 +179,23 @@ class StreamProtocol(ABC):
         with self._lifecycle_lock:
             self._stop.set()
             self._fail_pending(ProtocolError("protocol stopped"))
-            self.transport.close()
+            close_error: Exception | None = None
+            try:
+                self.transport.close()
+            except Exception as error:
+                close_error = error
             reader = self._reader
-            self._reader = None
         if reader is not None and reader is not threading.current_thread():
             reader.join(timeout=1.0)
+            if reader.is_alive():
+                raise TimeoutError(
+                    f"{type(self).__name__} reader thread did not stop within 1 second"
+                ) from close_error
+        with self._lifecycle_lock:
+            if self._reader is reader:
+                self._reader = None
+        if close_error is not None:
+            raise close_error
 
     def _reader_loop(self) -> None:
         try:

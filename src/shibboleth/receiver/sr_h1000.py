@@ -137,31 +137,53 @@ class SRH1000Driver(BaseReceiverDriver):
         self._command_lock = threading.RLock()
         self._generation: int | None = None
         self._tune_completions = 0
+        self._desired_feature_monitor: tuple[int, int] | None = None
+        self._desired_status_monitor: int | None = None
+        self._desired_data_filter: tuple[int, bytes, int] | None = None
         self.link = SSPLink(
             transport, event_sink=self._handle_ssp_frame, error_sink=self._link_failed,
         )
 
+    @property
+    def initialization_complete(self) -> bool:
+        with self._lock:
+            return self._state.connected and self._module_ready.is_set()
+
     def start(self) -> None:
-        self._module_ready.clear()
+        self._begin_initialization_epoch()
         self._generation = None
         self._set_connected(True, False)
         try:
             self.link.start()
             if not self._module_ready.wait(self.READY_TIMEOUT):
                 raise TimeoutError("timed out waiting for SSP PutModuleReady status=0")
+            if not self.state.connected:
+                raise ProtocolError("SR-H1000 initialization was interrupted")
         except Exception:
             self.link.stop()
             self._invalidate_state()
             raise
 
     def stop(self) -> None:
-        self.link.stop()
+        self._module_ready.set()
+        try:
+            self.link.stop()
+        finally:
+            self._invalidate_state()
+
+    def _begin_initialization_epoch(self) -> int:
+        with self._lock:
+            self._initialization_epoch += 1
+            epoch = self._initialization_epoch
+            connected = self._state.connected
         self._module_ready.clear()
-        self._invalidate_state()
+        self._set_connected(connected, False)
+        logger.info("SR-H1000 initialization epoch=%d started", epoch)
+        return epoch
 
     def _link_failed(self, error: BaseException) -> None:
         logger.debug("SSP connection invalidated: %s", error)
-        self._module_ready.clear()
+        self._module_ready.set()
         self._invalidate_state()
 
     def _request(
@@ -508,12 +530,17 @@ class SRH1000Driver(BaseReceiverDriver):
                 status = r.bounded(0, 1)
                 r.finish()
                 logger.info("SSP module readiness status=%d", status)
-                self._generation = None
-                self._invalidate_channel()
                 if status == 0:
+                    was_ready = self._module_ready.is_set()
                     self._module_ready.set()
-                    self._set_connected(True, True)
+                    if not was_ready:
+                        self._generation = None
+                        self._invalidate_channel()
+                        self._set_connected(True, False)
                 else:
+                    self._generation = None
+                    self._invalidate_channel()
+                    self._begin_initialization_epoch()
                     self._module_ready.clear()
                     self._set_connected(True, False)
                 return
@@ -576,6 +603,9 @@ class SRH1000Driver(BaseReceiverDriver):
         # must let the power command itself report unsupported parameters.
         if mode in (1, 2) and self._generation not in (None, 0x30):
             raise ValueError("this SSP power mode requires a Gen3 module")
+        previous_mode = self.state.sources["sirius"].extras.get("power_mode")
+        if mode >= 2 and (previous_mode is None or previous_mode < 2):
+            self._begin_initialization_epoch()
         return self._set(0x0008, bytes([mode]), readback=0x4007, timeout=5.5)
 
     def get_mute(self) -> Info:
@@ -590,8 +620,7 @@ class SRH1000Driver(BaseReceiverDriver):
     def reset(self) -> CommandResult:
         # Invalidate before sending: Ready can arrive before the caller wakes.
         with self._command_lock:
-            self._module_ready.clear()
-            self._set_connected(self.state.connected, False)
+            self._begin_initialization_epoch()
             self._invalidate_channel()
             return self._set(0x0009)
 
@@ -702,14 +731,26 @@ class SRH1000Driver(BaseReceiverDriver):
         return self._exchange(0x4014)
 
     def set_feature_monitor(self, vector: int, overrides: int = 0) -> CommandResult:
-        return self._set(0x000D, struct.pack(">IB", _integer("feature vector", vector, 0, 63),
-                                           _overrides(overrides)), readback=0x4014)
+        vector = _integer("feature vector", vector, 0, 63)
+        overrides = _overrides(overrides)
+        with self._command_lock:
+            result = self._set(
+                0x000D, struct.pack(">IB", vector, overrides), readback=0x4014
+            )
+            with self._lock:
+                self._desired_feature_monitor = (vector, overrides)
+            return result
 
     def get_status_monitor(self) -> Info:
         return self._exchange(0x4015)
 
     def set_status_monitor(self, vector: int) -> CommandResult:
-        return self._set(0x000E, struct.pack(">I", _integer("status vector", vector, 0, 0xFFF)), readback=0x4015)
+        vector = _integer("status vector", vector, 0, 0xFFF)
+        with self._command_lock:
+            result = self._set(0x000E, struct.pack(">I", vector), readback=0x4015)
+            with self._lock:
+                self._desired_status_monitor = vector
+            return result
 
     def get_status(self, system: int = 0) -> Info:
         return self._exchange(0x4016, bytes([_integer("status system", system, 0, 11)]))
@@ -805,8 +846,15 @@ class SRH1000Driver(BaseReceiverDriver):
     def set_data_filter(self, filter_type: int, vector: bytes, modification: int = 0) -> CommandResult:
         if not isinstance(vector, bytes) or len(vector) != 32:
             raise ValueError("data filter vector must be exactly 32 bytes")
-        return self._set(0x0020, bytes([_integer("filter type", filter_type, 0, 1),
-                                       _integer("modification", modification, 0, 2)]) + vector, readback=0x4032)
+        filter_type = _integer("filter type", filter_type, 0, 1)
+        modification = _integer("modification", modification, 0, 2)
+        with self._command_lock:
+            result = self._set(
+                0x0020, bytes([filter_type, modification]) + vector, readback=0x4032
+            )
+            with self._lock:
+                self._desired_data_filter = (filter_type, vector, modification)
+            return result
 
     def get_data_lsi(self, usi: int) -> Info:
         return self._exchange(0x4033, struct.pack(">H", _integer("USI", usi, 0, 1023)))
@@ -826,6 +874,7 @@ class SRH1000Driver(BaseReceiverDriver):
         if self.get_power_mode()["power_mode"] < 2:
             return
         self.get_version()
+        self._restore_monitoring_config()
         self.get_mute()
         self.get_gain()
         status = self.get_status()
@@ -833,3 +882,16 @@ class SRH1000Driver(BaseReceiverDriver):
             self.get_current_channel()
             self.get_pdt(status["subcode"])
         self.get_signal()
+
+    def _restore_monitoring_config(self) -> None:
+        with self._command_lock:
+            with self._lock:
+                feature_monitor = self._desired_feature_monitor
+                status_monitor = self._desired_status_monitor
+                data_filter = self._desired_data_filter
+            if feature_monitor is not None:
+                self.set_feature_monitor(*feature_monitor)
+            if status_monitor is not None:
+                self.set_status_monitor(status_monitor)
+            if data_filter is not None:
+                self.set_data_filter(*data_filter)

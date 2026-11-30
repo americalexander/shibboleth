@@ -412,6 +412,11 @@ driver.set_ir_pause(True)  # Requires firmware/hardware with instant replay
 driver.seek_ir(offset=-30, paused=False)
 ```
 
+Feature/status monitor selections and data filters set through these methods
+are retained as desired configuration in the running driver and reapplied
+during the state refresh after an SR-H1000 reset or wake. This desired
+configuration is in-memory only and is not restored after a daemon restart.
+
 These methods do not expand MQTT command routing. Source field/extras events
 use the existing MQTT bridge. Protocol tests use synthetic wire frames;
 physical receiver compatibility has not been verified.
@@ -435,10 +440,12 @@ module/opcode (the module owns its response sequence), while ISCP serializes
 requests and correlates status responses by command because the RS-232 protocol
 provides no transaction identifier.
 
-For SSP, the reader also acknowledges valid incoming MSG frames immediately and
-waits for PutModuleReady status=0 before the SR-H1000 driver reports itself ready.
-For ISCP, the reader remains active continuously so unsolicited receiver status
-changes are not lost while no command is outstanding.
+For SSP, the reader also acknowledges valid incoming MSG frames immediately.
+PutModuleReady status=0 marks the protocol epoch queryable, but the SR-H1000
+state remains unready (and all values last-known) until the lifecycle manager
+completes a state refresh for that same epoch. For ISCP, the reader remains
+active continuously so unsolicited receiver status changes are not lost while
+no command is outstanding.
 
 ## RS-232 profiles
 
@@ -636,10 +643,12 @@ SSP uses its sequence number and link ACK/NACK exchange, while ISCP serializes
 requests and correlates status responses by command because the RS-232 protocol
 provides no transaction identifier.
 
-For SSP, the reader also acknowledges valid incoming MSG frames immediately and
-waits for PutModuleReady status=0 before the SR-H1000 driver reports itself ready.
-For ISCP, the reader remains active continuously so unsolicited receiver status
-changes are not lost while no command is outstanding.
+For SSP, the reader also acknowledges valid incoming MSG frames immediately.
+PutModuleReady status=0 marks the protocol epoch queryable, but the SR-H1000
+state remains unready (and all values last-known) until the lifecycle manager
+completes a state refresh for that same epoch. For ISCP, the reader remains
+active continuously so unsolicited receiver status changes are not lost while
+no command is outstanding.
 
 ## RS-232 profiles
 

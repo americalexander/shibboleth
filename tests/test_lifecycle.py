@@ -174,6 +174,63 @@ def test_managed_driver_lifecycle_integration():
     assert ConnectionState.WAITING_READY in states
 
 
+def test_shutdown_unblocks_and_joins_a_blocked_lifecycle_worker():
+    started = threading.Event()
+    release = threading.Event()
+    driver = MagicMock()
+
+    def block_start():
+        started.set()
+        assert release.wait(2)
+
+    driver.start.side_effect = block_start
+    driver.stop.side_effect = release.set
+    transport = MagicMock()
+    managed = ManagedReceiverDriver(driver, transport)
+
+    managed.start()
+    assert started.wait(1)
+    managed.stop()
+
+    assert not managed.is_running
+    assert driver.stop.call_count >= 1
+    transport.close.assert_called()
+    with pytest.raises(RuntimeError, match="cannot be restarted"):
+        managed.start()
+
+
+def test_lifecycle_worker_supervises_unexpected_operation_errors():
+    driver = MagicMock()
+    transport = MagicMock()
+    managed = ManagedReceiverDriver(
+        driver, transport, BackoffConfig(initial_delay=0.01, max_delay=0.01)
+    )
+    transitions = []
+    managed.lifecycle.add_state_listener(transitions.append)
+    calls = 0
+
+    def fail_once():
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("unexpected lifecycle error")
+
+    def stop_after_backoff():
+        managed.lifecycle.request_stop()
+
+    managed._handle_disconnected = fail_once
+    managed._handle_backoff = stop_after_backoff
+    managed.start()
+    runner = managed._runner_thread
+    assert runner is not None
+    runner.join(timeout=2)
+
+    assert not runner.is_alive()
+    assert calls == 1
+    assert ConnectionState.BACKOFF in transitions
+    driver.invalidate_state.assert_called_once_with()
+    managed.stop()
+
+
 def test_receiver_silence_recovers_while_serial_transport_stays_available():
     failed_probe = threading.Event()
     successful_probe = threading.Event()
@@ -196,6 +253,7 @@ def test_receiver_silence_recovers_while_serial_transport_stays_available():
         def __init__(self, transport):
             self.transport = transport
             self.state = SimpleNamespace(connected=False, ready=False)
+            self.initialization_epoch = 0
             self.starts = 0
             self.probes = 0
 
@@ -204,11 +262,19 @@ def test_receiver_silence_recovers_while_serial_transport_stays_available():
             self.state.connected = True
             self.state.ready = True
 
+        @property
+        def initialization_complete(self):
+            return self.state.connected
+
         def stop(self):
             self.invalidate_state()
 
         def query_all(self):
             pass
+
+        def complete_initialization(self, epoch):
+            assert epoch == self.initialization_epoch
+            self.state.ready = True
 
         def health_check(self, timeout):
             assert timeout == 0.01
@@ -261,6 +327,62 @@ def test_inactivity_deadline_invalidates_last_known_state():
     assert managed.lifecycle.state == ConnectionState.BACKOFF
     driver.invalidate_state.assert_called_once_with()
     driver.health_check.assert_not_called()
+
+
+@pytest.mark.parametrize("ready_on_epoch_change", [False, True])
+def test_initialization_epoch_refreshes_state_after_reset_or_wake(ready_on_epoch_change):
+    class EpochReceiver:
+        def __init__(self):
+            self.initialization_epoch = 4
+            self.state = SimpleNamespace(connected=True, ready=True)
+            self.initialization_complete = True
+            self.queries = []
+
+        def query_all(self):
+            assert not self.state.ready
+            self.queries.append(self.initialization_epoch)
+
+        def complete_initialization(self, epoch):
+            assert epoch == self.initialization_epoch
+            self.state.ready = True
+
+        def health_check(self, timeout):
+            raise AssertionError("health check should not run during epoch refresh")
+
+        def invalidate_state(self):
+            self.state.connected = False
+            self.state.ready = False
+
+        def stop(self):
+            pass
+
+    driver = EpochReceiver()
+    managed = ManagedReceiverDriver(
+        driver,
+        MagicMock(),
+        health_check_config=HealthCheckConfig(
+            interval=10, timeout=1, inactivity_timeout=20,
+        ),
+    )
+    managed.lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    managed._operational_epoch = driver.initialization_epoch
+    managed._last_health_success = time.monotonic()
+    driver.initialization_epoch += 1
+    driver.state.ready = False
+    driver.initialization_complete = ready_on_epoch_change
+
+    managed._handle_operational()
+    if not ready_on_epoch_change:
+        assert managed.lifecycle.state == ConnectionState.WAITING_READY
+        driver.initialization_complete = True
+        managed._handle_waiting_ready()
+
+    assert managed.lifecycle.state == ConnectionState.QUERY_STATE
+    managed._handle_query_state()
+    assert driver.queries == [5]
+    assert driver.state.ready
+    assert managed.lifecycle.state == ConnectionState.OPERATIONAL
+    assert managed._operational_epoch == 5
 
 
 def test_lifecycle_context_success():

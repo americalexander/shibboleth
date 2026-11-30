@@ -211,6 +211,28 @@ def test_unsolicited_status_routes_without_zone_hint(driver):
     assert main.extras == {"subwoofer_level": -15, "xm_artist": "Artist", "sleep_minutes": 0}
 
 
+def test_main_power_off_to_on_starts_new_initialization_epoch(driver):
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    epoch = driver.initialization_epoch
+
+    driver.apply_message(ISCPMessage("PWR", "01"))
+
+    assert driver.initialization_epoch == epoch + 1
+    assert driver.state.connected and not driver.state.ready
+
+
+def test_tx_start_stays_unready_until_initial_state_refresh(driver):
+    driver.start()
+
+    assert driver.state.connected
+    assert not driver.state.ready
+    assert driver.initialization_complete
+
+    driver.complete_initialization(driver.initialization_epoch)
+
+    assert driver.state.ready
+
+
 def test_timeout_and_unavailable_response_preserve_state(driver):
     driver.apply_message(ISCPMessage("MVL", "32"))
     driver.protocol.transact.side_effect = ProtocolTimeout("no response")

@@ -73,12 +73,27 @@ class ReceiverApplication:
     def start(self) -> None:
         """Start MQTT and the serial lifecycle; both run in background threads."""
         logger.info("starting receiver application model=%s", self.driver.capabilities.model)
-        self.mqtt.start()
-        self.managed_driver.start()
+        try:
+            self.mqtt.start()
+            self.managed_driver.start()
+        except Exception:
+            try:
+                self.mqtt.stop()
+            except Exception:
+                logger.exception("failed to stop MQTT after receiver startup failure")
+            raise
 
     def stop(self) -> None:
         """Stop the serial lifecycle, then MQTT (so the final state is published)."""
-        self.managed_driver.stop()
-        self.mqtt.stop()
-        logger.info("receiver application stopped")
+        try:
+            self.managed_driver.stop()
+        except Exception:
+            try:
+                self.mqtt.stop()
+            except Exception:
+                logger.exception("failed to stop MQTT after receiver shutdown failure")
+            raise
+        else:
+            self.mqtt.stop()
+            logger.info("receiver application stopped")
 

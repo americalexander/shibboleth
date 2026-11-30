@@ -76,9 +76,11 @@ def main(argv: list[str] | None = None) -> int:
 
     with configure_logging(config):
         app = ReceiverApplication(config)
-        app.start()
         try:
-            stop.wait()
+            app.start()
+            while not stop.wait(0.25):
+                if not app.managed_driver.is_running:
+                    raise RuntimeError("receiver lifecycle worker exited unexpectedly")
         finally:
             app.stop()
     return 0

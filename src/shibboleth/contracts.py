@@ -50,6 +50,18 @@ class ReceiverDriver(ABC):
         """Return the latest device-confirmed state."""
         raise NotImplementedError
 
+    @property
+    @abstractmethod
+    def initialization_epoch(self) -> int:
+        """Return the current protocol initialization generation."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def initialization_complete(self) -> bool:
+        """Whether the current protocol epoch can be queried for state."""
+        raise NotImplementedError
+
     @abstractmethod
     def start(self) -> None:
         """Open the protocol and begin receiving asynchronous events."""
@@ -93,6 +105,11 @@ class ReceiverDriver(ABC):
 
         A device may implement this as a series of protocol questions/gets.
         """
+        raise NotImplementedError
+
+    @abstractmethod
+    def complete_initialization(self, epoch: int) -> None:
+        """Mark state current only after the specified epoch has been refreshed."""
         raise NotImplementedError
 
     @abstractmethod

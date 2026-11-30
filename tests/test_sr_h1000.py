@@ -243,7 +243,24 @@ def test_ready_and_gci_invalidate_retained_observations():
     assert driver.state.connected and not driver.state.ready
     assert not driver._module_ready.is_set()
     put(driver, 0x8000, b"\x00")
-    assert driver.state.ready and driver._module_ready.is_set()
+    assert driver.initialization_complete and driver._module_ready.is_set()
+    assert not driver.state.ready
+
+
+def test_duplicate_ready_notification_does_not_invalidate_confirmed_epoch():
+    driver = SRH1000Driver(DummyTransport())
+    driver._set_connected(True, True)
+    driver._module_ready.set()
+    driver._generation = 0x30
+    driver._set_source_extra("sirius", "channel_valid", True)
+    epoch = driver.initialization_epoch
+
+    put(driver, 0x8000, b"\x00")
+
+    assert driver.initialization_epoch == epoch
+    assert driver.state.ready
+    assert driver._generation == 0x30
+    assert driver.state.sources["sirius"].extras["channel_valid"]
 
 
 def test_invalid_notification_logs_and_next_notification_survives(caplog):
@@ -431,6 +448,31 @@ def test_setters_encode_parameters_and_read_device_values(monkeypatch, method, a
     assert result.accepted and result.confirmed
 
 
+def test_query_all_restores_desired_monitoring_config():
+    driver = SRH1000Driver(DummyTransport())
+    driver._set = MagicMock()
+    vector = b"\xaa" * 32
+    driver.set_feature_monitor(7, 14)
+    driver.set_status_monitor(0x0FFF)
+    driver.set_data_filter(1, vector, 2)
+
+    driver.get_power_mode = MagicMock(return_value={"power_mode": 3})
+    driver.get_version = MagicMock()
+    driver.get_mute = MagicMock()
+    driver.get_gain = MagicMock()
+    driver.get_status = MagicMock(return_value={"code": 2, "subcode": 0})
+    driver.get_signal = MagicMock()
+
+    driver.query_all()
+
+    assert [call.args[0] for call in driver._set.call_args_list] == [
+        0x000D, 0x000E, 0x0020, 0x000D, 0x000E, 0x0020,
+    ]
+    assert driver._set.call_args_list[-3].args[1] == struct.pack(">IB", 7, 14)
+    assert driver._set.call_args_list[-2].args[1] == struct.pack(">I", 0x0FFF)
+    assert driver._set.call_args_list[-1].args[1] == bytes([1, 2]) + vector
+
+
 def test_same_channel_retune_requires_new_completion(monkeypatch):
     driver, _ = scripted_driver(monkeypatch, {0x000A: channel_info()})
     driver.tune_channel(42)
@@ -456,18 +498,38 @@ def test_reset_ack_retains_values_as_last_known(monkeypatch):
     driver, calls = scripted_driver(monkeypatch, {0x0009: b""})
     driver._set_connected(True, True)
     driver._set_source_field("sirius", "volume", -12)
+    epoch = driver.initialization_epoch
     result = driver.reset()
     assert calls[0][0] == 0x0009
     assert result.confirmed
+    assert driver.initialization_epoch == epoch + 1
     assert driver.state.connected and not driver.state.ready
     assert driver.state.sources["sirius"].volume == -12
 
 
 def test_unobserved_gen3_can_wake_into_managed_power_without_illegal_version_query(monkeypatch):
     driver, calls = scripted_driver(monkeypatch, {0x0008: b"", 0x4007: b"\x02"})
+    epoch = driver.initialization_epoch
     driver.set_power_mode(2)
     assert [call[0] for call in calls] == [0x0008, 0x4007]
     assert calls[0][2] >= 5
+    assert driver.initialization_epoch == epoch + 1
+    assert driver.state.sources["sirius"].extras["power_mode"] == 2
+
+
+def test_module_not_ready_event_starts_new_initialization_epoch():
+    driver = SRH1000Driver(DummyTransport())
+    driver._set_connected(True, True)
+    epoch = driver.initialization_epoch
+
+    put(driver, 0x8000, b"\x01")
+    assert driver.initialization_epoch == epoch + 1
+    assert driver.state.connected and not driver.state.ready
+
+    put(driver, 0x8000, b"\x00")
+    assert driver.initialization_epoch == epoch + 1
+    assert driver.state.connected and not driver.state.ready
+    assert driver.initialization_complete
 
 
 def test_response_identifier_mismatch_is_rejected_without_cache_mutation(monkeypatch):

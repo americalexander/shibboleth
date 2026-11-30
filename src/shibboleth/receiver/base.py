@@ -40,6 +40,7 @@ class BaseReceiverDriver(ReceiverDriver):
         self._event_sinks = [event_sink] if event_sink is not None else []
         self._lock = threading.RLock()
         self._event_lock = threading.Lock()
+        self._initialization_epoch = 0
 
     @property
     def capabilities(self) -> ReceiverCapabilities:
@@ -49,6 +50,30 @@ class BaseReceiverDriver(ReceiverDriver):
     def state(self) -> ReceiverState:
         """Return a detached, consistent snapshot of receiver state."""
         return self.snapshot_state()
+
+    @property
+    def initialization_epoch(self) -> int:
+        with self._lock:
+            return self._initialization_epoch
+
+    @property
+    def initialization_complete(self) -> bool:
+        """Whether the live protocol can answer state queries for this epoch."""
+        with self._lock:
+            return self._state.connected
+
+    def complete_initialization(self, epoch: int) -> None:
+        """Mark cached state current after a complete, stable device refresh."""
+        with self._lock:
+            if epoch != self._initialization_epoch:
+                raise RuntimeError("receiver initialization changed during state refresh")
+            if not self._state.connected:
+                raise RuntimeError("receiver disconnected during state refresh")
+            previous = (self._state.connected, self._state.ready)
+            self._state.ready = True
+            current = (self._state.connected, self._state.ready)
+        if previous != current:
+            logger.info("receiver model=%s connected=%s ready=%s", self.capabilities.model, *current)
 
     def snapshot_state(self) -> ReceiverState:
         """Return an isolated, internally consistent copy of receiver state."""
