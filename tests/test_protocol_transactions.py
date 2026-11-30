@@ -2,7 +2,9 @@ import queue
 import threading
 import time
 import logging
+import pytest
 
+from shibboleth.protocol.base import ProtocolTimeout
 from shibboleth.protocol.iscp import ISCPMessage, ISCPProtocol
 from shibboleth.protocol.ssp import LinkOp, SSPFrame, SSPLink, SSPStreamParser
 
@@ -61,6 +63,16 @@ def test_ssp_stream_parser_uses_spec_escape_values():
     parser = SSPStreamParser()
     assert parser.feed(wire[:3]) == []
     assert parser.feed(wire[3:]) == [frame]
+
+
+def test_iscp_transaction_lock_wait_is_bounded():
+    protocol = ISCPProtocol(FakeTransport())
+    protocol._tx_lock.acquire()
+    try:
+        with pytest.raises(ProtocolTimeout, match="waiting to send ISCP command"):
+            protocol.transact("PWR", "QSTN", timeout=0.01)
+    finally:
+        protocol._tx_lock.release()
 
 
 def test_ssp_transaction_handles_ack_response_and_put_event():

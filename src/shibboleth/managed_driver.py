@@ -12,7 +12,13 @@ import time
 from typing import TYPE_CHECKING
 
 from .contracts import SerialTransport
-from .lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState, LifecycleContext
+from .lifecycle import (
+    BackoffConfig,
+    ConnectionLifecycle,
+    ConnectionState,
+    HealthCheckConfig,
+    LifecycleContext,
+)
 
 if TYPE_CHECKING:
     from .contracts import ReceiverDriver
@@ -43,10 +49,13 @@ class ManagedReceiverDriver:
         driver: ReceiverDriver,
         transport: SerialTransport,
         backoff_config: BackoffConfig | None = None,
+        health_check_config: HealthCheckConfig | None = None,
     ) -> None:
         self.driver = driver
         self.transport = transport
         self.lifecycle = ConnectionLifecycle(backoff_config=backoff_config)
+        self.health_check_config = health_check_config or HealthCheckConfig()
+        self._last_health_success: float | None = None
         self._runner_thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -180,6 +189,7 @@ class ManagedReceiverDriver:
         
         if self.lifecycle.state == ConnectionState.QUERY_STATE:
             # Context succeeded, device is operational
+            self._last_health_success = time.monotonic()
             self.lifecycle.transition_to(ConnectionState.OPERATIONAL)
 
     def _handle_operational(self) -> None:
@@ -190,23 +200,56 @@ class ManagedReceiverDriver:
         error or serial I/O failure occurs, the driver will call stop() or
         _invalidate_state().
         """
-        # Sleep briefly and check if connection is still good
-        # In a real application, this might integrate with the driver's
-        # heartbeat or implement application-level keep-alives
-        for _ in range(10):  # 1 second total (100ms * 10)
-            if self.lifecycle.should_stop():
+        if self.lifecycle.should_stop():
+            return
+
+        state = self.driver.state
+        if not state.connected or not state.ready:
+            self._fail_health_check(RuntimeError("driver lost connection"))
+            return
+
+        now = time.monotonic()
+        if self._last_health_success is None:
+            self._last_health_success = now
+        inactivity = now - self._last_health_success
+        if inactivity >= self.health_check_config.inactivity_timeout:
+            self._fail_health_check(TimeoutError(
+                f"receiver status expired after {inactivity:.1f}s without a response"
+            ))
+            return
+
+        if inactivity >= self.health_check_config.interval:
+            try:
+                self.driver.health_check(self.health_check_config.timeout)
+            except Exception as error:
+                logger.warning("receiver health check failed: %s", error)
+                self._fail_health_check(error)
                 return
 
             state = self.driver.state
             if not state.connected or not state.ready:
-                logger.debug("connection lost (connected or ready flag cleared)")
-                self.lifecycle.transition_to(
-                    ConnectionState.BACKOFF,
-                    error=RuntimeError("driver lost connection"),
-                )
+                self._fail_health_check(RuntimeError(
+                    "receiver did not remain ready after health check"
+                ))
                 return
+            self._last_health_success = time.monotonic()
+            logger.debug("receiver health check succeeded")
+            return
 
-            time.sleep(0.1)
+        remaining = min(
+            self.health_check_config.interval - inactivity,
+            self.health_check_config.inactivity_timeout - inactivity,
+            0.1,
+        )
+        time.sleep(max(remaining, 0.0))
+
+    def _fail_health_check(self, error: Exception) -> None:
+        self._last_health_success = None
+        try:
+            self.driver.invalidate_state()
+        except Exception:
+            logger.exception("failed to invalidate receiver state after health check failure")
+        self.lifecycle.transition_to(ConnectionState.BACKOFF, error=error)
 
     def _handle_backoff(self) -> None:
         """BACKOFF: Wait before attempting reconnection."""

@@ -95,6 +95,16 @@ class ReceiverDriver(ABC):
         """
         raise NotImplementedError
 
+    @abstractmethod
+    def health_check(self, timeout: float) -> None:
+        """Perform one bounded protocol query and raise if the device is silent."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def invalidate_state(self) -> None:
+        """Mark retained observations as last-known rather than current-confirmed."""
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class ReceiverEvent:

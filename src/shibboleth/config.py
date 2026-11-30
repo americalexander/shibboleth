@@ -11,6 +11,10 @@ Example (TX-SR706)::
         initial_delay: 1
         multiplier: 2
         max_delay: 60
+      health_check:             # optional receiver liveness/freshness checks
+        interval: 30
+        timeout: 2
+        inactivity_timeout: 120
 
     mqtt:
       host: mqtt.example
@@ -37,7 +41,7 @@ from typing import Any
 import yaml
 
 from .app import AppConfig
-from .lifecycle import BackoffConfig
+from .lifecycle import BackoffConfig, HealthCheckConfig
 from .mqtt import MQTTConfig
 from .transport import SerialConfig
 
@@ -64,7 +68,7 @@ def parse_config(data: Any) -> AppConfig:
     root = _mapping(data, "configuration", {"receiver", "mqtt", "logging"})
     receiver = _mapping(
         _require(root, "receiver", "configuration"),
-        "receiver", {"type", "serial", "reconnect"},
+        "receiver", {"type", "serial", "reconnect", "health_check"},
     )
     mqtt = _mapping(
         _require(root, "mqtt", "configuration"),
@@ -103,6 +107,20 @@ def parse_config(data: Any) -> AppConfig:
             })
         except ValueError as exc:
             raise ConfigError(f"receiver.reconnect: {exc}") from exc
+
+    health_check = None
+    if receiver.get("health_check") is not None:
+        health = _mapping(
+            receiver["health_check"], "receiver.health_check",
+            {"interval", "timeout", "inactivity_timeout"},
+        )
+        try:
+            health_check = HealthCheckConfig(**{
+                key: _number(value, f"receiver.health_check.{key}")
+                for key, value in health.items()
+            })
+        except ValueError as exc:
+            raise ConfigError(f"receiver.health_check: {exc}") from exc
 
     min_delay = _number(mqtt.get("reconnect_min_delay", 1.0), "mqtt.reconnect_min_delay")
     max_delay = _number(mqtt.get("reconnect_max_delay", 60.0), "mqtt.reconnect_max_delay")
@@ -152,6 +170,7 @@ def parse_config(data: Any) -> AppConfig:
         backoff=backoff,
         log_level=level,
         log_levels=log_levels,
+        health_check=health_check,
     )
 
 

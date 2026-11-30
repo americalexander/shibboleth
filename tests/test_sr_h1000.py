@@ -1,8 +1,10 @@
 from shibboleth.models import MuteState, PowerState
 from shibboleth.receiver.sr_h1000 import SRH1000Driver
 import struct
+import threading
 
 import pytest
+from unittest.mock import MagicMock
 from shibboleth.protocol.base import ProtocolMessageError, ProtocolTimeout
 from shibboleth.protocol.ssp import LinkOp, SSPFrame
 from shibboleth.receiver.sr_h1000 import SSPCommandError
@@ -369,6 +371,37 @@ def test_timeout_invalidates_state(monkeypatch):
         driver.get_mute()
     assert not driver.state.connected and not driver.state.ready
     assert driver.state.sources["sirius"].channel == 42
+
+
+def test_bounded_health_check_detects_receiver_silence_with_open_serial_port():
+    transport = DummyTransport()
+    driver = SRH1000Driver(transport)
+    driver._set_connected(True, True)
+    driver._set_source_field("sirius", "volume", -12)
+    driver.link.transact = MagicMock(side_effect=ProtocolTimeout("receiver is silent"))
+
+    with pytest.raises(ProtocolTimeout, match="receiver is silent"):
+        driver.health_check(timeout=0.025)
+
+    driver.link.transact.assert_called_once_with(
+        b"\x40\x07", response_opcode=0x6007, timeout=0.025,
+    )
+    assert transport.is_open
+    assert not driver.state.connected and not driver.state.ready
+    assert driver.state.sources["sirius"].volume == -12
+
+
+def test_health_check_has_a_bounded_wait_for_other_commands():
+    driver = SRH1000Driver(DummyTransport())
+    driver._command_lock = threading.Lock()
+    driver._command_lock.acquire()
+    driver.link.transact = MagicMock()
+    try:
+        with pytest.raises(ProtocolTimeout, match="waiting to send SSP command"):
+            driver.health_check(timeout=0.01)
+    finally:
+        driver._command_lock.release()
+    driver.link.transact.assert_not_called()
 
 
 @pytest.mark.parametrize("method,args,opcode,params,get_opcode,body", [

@@ -188,16 +188,22 @@ class ISCPProtocol(StreamProtocol):
         the caller should supply ``expected_parameter`` when the protocol
         semantics permit it.
         """
-        with self._tx_lock:
+        started = time.monotonic()
+        deadline = started + timeout
+        if not self._tx_lock.acquire(timeout=timeout):
+            logger.warning("ISCP transaction lock timeout command=%s timeout=%.3fs", command, timeout)
+            raise ProtocolTimeout(f"timed out waiting to send ISCP command {command}")
+        try:
+            if deadline <= time.monotonic():
+                raise ProtocolTimeout(f"ISCP command {command} expired before transmission")
             transaction = self._pending.create(self._pending_key)
             with self._response_lock:
                 self._expected_command = (command, "1")
                 self._expected_parameter = expected_parameter
-            started = time.monotonic()
             try:
                 self._log_message("TX", ISCPMessage(command, parameter))
                 self.transport.write(self.encode(command, parameter))
-                response = transaction.wait(timeout)
+                response = transaction.wait(max(0.0, deadline - time.monotonic()))
                 logger.debug("ISCP transaction completed command=%s elapsed=%.3fs",
                              command, time.monotonic() - started)
                 return response
@@ -209,6 +215,8 @@ class ISCPProtocol(StreamProtocol):
                     self._expected_command = None
                     self._expected_parameter = None
                 self._pending.pop(self._pending_key)
+        finally:
+            self._tx_lock.release()
 
     def _feed(self, data: bytes) -> None:
         for message in self.parser.feed(data):

@@ -5,11 +5,17 @@ from __future__ import annotations
 import threading
 import time
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from shibboleth.lifecycle import BackoffConfig, ConnectionLifecycle, ConnectionState
+from shibboleth.lifecycle import (
+    BackoffConfig,
+    ConnectionLifecycle,
+    ConnectionState,
+    HealthCheckConfig,
+)
 from shibboleth.managed_driver import ManagedReceiverDriver
 
 
@@ -166,6 +172,95 @@ def test_managed_driver_lifecycle_integration():
     assert ConnectionState.OPENING_SERIAL in states
     assert ConnectionState.PROTOCOL_INIT in states
     assert ConnectionState.WAITING_READY in states
+
+
+def test_receiver_silence_recovers_while_serial_transport_stays_available():
+    failed_probe = threading.Event()
+    successful_probe = threading.Event()
+
+    class OpenTransport:
+        def __init__(self):
+            self.opened = False
+
+        @property
+        def is_open(self):
+            return self.opened
+
+        def open(self):
+            self.opened = True
+
+        def close(self):
+            self.opened = False
+
+    class IntermittentReceiver:
+        def __init__(self, transport):
+            self.transport = transport
+            self.state = SimpleNamespace(connected=False, ready=False)
+            self.starts = 0
+            self.probes = 0
+
+        def start(self):
+            self.starts += 1
+            self.state.connected = True
+            self.state.ready = True
+
+        def stop(self):
+            self.invalidate_state()
+
+        def query_all(self):
+            pass
+
+        def health_check(self, timeout):
+            assert timeout == 0.01
+            assert self.transport.is_open
+            self.probes += 1
+            if self.probes == 1:
+                failed_probe.set()
+                raise TimeoutError("receiver did not answer; serial port remains open")
+            successful_probe.set()
+
+        def invalidate_state(self):
+            self.state.connected = False
+            self.state.ready = False
+
+    transport = OpenTransport()
+    driver = IntermittentReceiver(transport)
+    managed = ManagedReceiverDriver(
+        driver,
+        transport,
+        BackoffConfig(initial_delay=0.01, max_delay=0.01),
+        HealthCheckConfig(interval=0.01, timeout=0.01, inactivity_timeout=0.05),
+    )
+    managed.start()
+    try:
+        assert failed_probe.wait(2)
+        assert successful_probe.wait(2)
+        assert driver.starts >= 2
+        assert driver.probes >= 2
+        assert managed.lifecycle.state == ConnectionState.OPERATIONAL
+        assert driver.state.connected and driver.state.ready
+    finally:
+        managed.stop()
+
+
+def test_inactivity_deadline_invalidates_last_known_state():
+    driver = MagicMock()
+    driver.state = SimpleNamespace(connected=True, ready=True)
+    managed = ManagedReceiverDriver(
+        driver,
+        MagicMock(),
+        health_check_config=HealthCheckConfig(
+            interval=1, timeout=0.1, inactivity_timeout=2,
+        ),
+    )
+    managed.lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    managed._last_health_success = time.monotonic() - 3
+
+    managed._handle_operational()
+
+    assert managed.lifecycle.state == ConnectionState.BACKOFF
+    driver.invalidate_state.assert_called_once_with()
+    driver.health_check.assert_not_called()
 
 
 def test_lifecycle_context_success():

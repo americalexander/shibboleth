@@ -1,33 +1,3 @@
-## 0.2.1 transaction-edge-case hardening
-
-This release hardens the shared SSP/ISCP transaction layer:
-
-- SSP link acknowledgements are correlated by `(PROTO, MODID, SEQ)`.
-  Protocol responses match `(PROTO, MODID, response opcode)` because the
-  module assigns its own response sequence number.
-- SSP duplicates replay the exact cached ACK without redispatch. Only the
-  latest message per module is retained, allowing sequence reuse after wrap
-  or reset.
-- SSP keeps the 100 ms link ACK deadline separate from a 200 ms higher-level response deadline.
-- ISCP response matching distinguishes `QSTN` notifications from status responses and supports an `expected_parameter` constraint for commands whose responses echo the requested value.
-- ISCP CR/LF is consumed as a single terminator.
-- Pending waits tolerate condition-variable wakeups by waiting against a monotonic deadline.
-- The TX-SR706 command path uses echoed parameters to reject unrelated same-command notifications when possible.
-
-The ISCP protocol has no transaction identifier, so a same-command unsolicited status that is otherwise identical to a solicited response remains fundamentally ambiguous; callers should use `expected_parameter` where the receiver semantics permit it.
-
-**Device-confirmed state model:**
-- `CommandResult` now explicitly distinguishes `accepted` (transmitted) from `confirmed` (device acknowledged).
-- State values are marked as "device-confirmed" only when `connected=True` and `ready=True`.
-- When the serial connection drops, `_invalidate_state()` marks all zone/source state as "last known" rather than current-confirmed.
-- Drivers no longer perform optimistic state updates; state converges through unsolicited device updates (ISCP/SSP frames) and query responses.
-
-**Production lifecycle and recovery:**
-- `ConnectionLifecycle` manages a state machine with explicit states: DISCONNECTED, OPENING_SERIAL, PROTOCOL_INIT, WAITING_READY, QUERY_STATE, OPERATIONAL, BACKOFF, RECONNECT.
-- `ManagedReceiverDriver` wraps drivers with automatic recovery from transient failures (USB disappearance, power cycles, adapter resets).
-- Exponential backoff (1s, 2s, 4s, 8s, 16s, 30s, 60s, ...) with configurable maximum prevents flood-retry on persistent failures.
-- No Python process restart required for recovery.
-
 # shibboleth
 
 A protocol-independent Python controller for RS-232 audio receivers.
@@ -84,6 +54,16 @@ Exponential Backoff Sequence:
 | `OPERATIONAL` | Device is healthy; monitor for connection loss |
 | `BACKOFF` | Wait before reconnection attempt |
 | `RECONNECT` | Close old connection and retry |
+
+While operational, the manager periodically sends a bounded protocol query
+(`PWR` for TX-SR706, power status for SR-H1000). A timeout or expired
+inactivity window invalidates connection/readiness immediately, preserves the
+last-known values, and enters the normal reconnect backoff. This detects a
+silent receiver even when the USB serial port remains open.
+
+Health checks default to a 30-second interval, a 2-second response timeout,
+and a 120-second maximum freshness age. Configure them under
+`receiver.health_check`; `inactivity_timeout` must exceed `interval`.
 
 ### Configuration (Python API)
 
@@ -494,6 +474,10 @@ TX-SR706:
         initial_delay: 1
         multiplier: 2
         max_delay: 60
+      health_check:               # optional; defaults shown
+        interval: 30
+        timeout: 2
+        inactivity_timeout: 120
 
     mqtt:
       host: mqtt.example

@@ -335,19 +335,30 @@ class TXSR706Driver(BaseReceiverDriver):
     def step_xm_category(self, direction: str) -> CommandResult:
         return self._step("XCT", direction)
 
-    def query(self, command: str, zone: str) -> ISCPMessage:
+    def query(
+        self, command: str, zone: str, *, timeout: float = ISCPProtocol.RESPONSE_TIMEOUT
+    ) -> ISCPMessage:
         supported = set(_ZONE_COMMANDS.get(zone, {}).values())
         if zone == "main":
             supported.update(_EXTRA_COMMANDS)
             supported.update({"LTN", "RAS"})
         if command not in supported:
             raise ValueError(f"query {command} is not supported in zone: {zone}")
-        message = self.protocol.transact(command, "QSTN")
+        if timeout == ISCPProtocol.RESPONSE_TIMEOUT:
+            message = self.protocol.transact(command, "QSTN")
+        else:
+            message = self.protocol.transact(command, "QSTN", timeout=timeout)
         self.apply_message(message)
         return message
 
-    def query_power(self, zone: str) -> ISCPMessage:
-        return self.query(self._zone_command(zone, "power"), zone)
+    def health_check(self, timeout: float) -> None:
+        """Confirm the receiver responds to a bounded Main power query."""
+        self.query_power("main", timeout=timeout)
+
+    def query_power(
+        self, zone: str, *, timeout: float = ISCPProtocol.RESPONSE_TIMEOUT
+    ) -> ISCPMessage:
+        return self.query(self._zone_command(zone, "power"), zone, timeout=timeout)
 
     def query_mute(self, zone: str) -> ISCPMessage:
         return self.query(self._zone_command(zone, "mute"), zone)

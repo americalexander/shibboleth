@@ -12,7 +12,7 @@ from typing import Any
 from ..models import (
     CommandResult, MuteState, PowerState, ReceiverCapabilities, SourceCapabilities,
 )
-from ..protocol.base import ProtocolError, ProtocolMessageError
+from ..protocol.base import ProtocolError, ProtocolMessageError, ProtocolTimeout
 from ..protocol.ssp import SSPFrame, SSPLink
 from .base import BaseReceiverDriver
 
@@ -178,35 +178,52 @@ class SRH1000Driver(BaseReceiverDriver):
             self._link_failed(error)
             raise
 
-    def _exchange(self, opcode: int, params: bytes = b"", *, timeout: float = 0.2) -> Info:
-        with self._command_lock:
-            with self._lock:
-                completions = self._tune_completions
-            response = self._request(opcode, params, timeout=timeout)
-            reader = _Reader(response)
-            actual, error = reader.number("H"), reader.number("H")
-            if actual != opcode | 0x2000:
-                raise ProtocolMessageError(f"unexpected SSP response opcode 0x{actual:04x}")
-            if error:
-                reader.finish()
-                if error == 0x0101:
-                    self._invalidate_channel()
-                logger.warning("SSP receiver rejected opcode=%04x error=%04x", opcode, error)
-                raise SSPCommandError(opcode, error)
-            info = self._decode(opcode, reader)
+    def _exchange(
+        self,
+        opcode: int,
+        params: bytes = b"",
+        *,
+        timeout: float = 0.2,
+        lock_timeout: float | None = None,
+    ) -> Info:
+        if lock_timeout is None:
+            with self._command_lock:
+                return self._exchange_locked(opcode, params, timeout)
+        if not self._command_lock.acquire(timeout=lock_timeout):
+            raise ProtocolTimeout(f"timed out waiting to send SSP command 0x{opcode:04x}")
+        try:
+            return self._exchange_locked(opcode, params, timeout)
+        finally:
+            self._command_lock.release()
+
+    def _exchange_locked(self, opcode: int, params: bytes, timeout: float) -> Info:
+        with self._lock:
+            completions = self._tune_completions
+        response = self._request(opcode, params, timeout=timeout)
+        reader = _Reader(response)
+        actual, error = reader.number("H"), reader.number("H")
+        if actual != opcode | 0x2000:
+            raise ProtocolMessageError(f"unexpected SSP response opcode 0x{actual:04x}")
+        if error:
             reader.finish()
-            self._validate_echo(opcode, params, info)
-            if opcode in (0x000A, 0x000B):
-                with self._lock:
-                    completed = (
-                        self._tune_completions != completions
-                        and self._state.sources["sirius"].channel == info["channel"]
-                        and self._state.sources["sirius"].extras.get("tune_completed", False)
-                    )
-                self._observe(opcode, info, tune_completed=completed)
-            else:
-                self._observe(opcode, info)
-            return info
+            if error == 0x0101:
+                self._invalidate_channel()
+            logger.warning("SSP receiver rejected opcode=%04x error=%04x", opcode, error)
+            raise SSPCommandError(opcode, error)
+        info = self._decode(opcode, reader)
+        reader.finish()
+        self._validate_echo(opcode, params, info)
+        if opcode in (0x000A, 0x000B):
+            with self._lock:
+                completed = (
+                    self._tune_completions != completions
+                    and self._state.sources["sirius"].channel == info["channel"]
+                    and self._state.sources["sirius"].extras.get("tune_completed", False)
+                )
+            self._observe(opcode, info, tune_completed=completed)
+        else:
+            self._observe(opcode, info)
+        return info
 
     @staticmethod
     def _validate_echo(opcode: int, params: bytes, info: Info) -> None:
@@ -546,8 +563,12 @@ class SRH1000Driver(BaseReceiverDriver):
         self._require_sirius(source)
         return self.tune_channel(channel)
 
-    def get_power_mode(self) -> Info:
-        return self._exchange(0x4007)
+    def health_check(self, timeout: float) -> None:
+        """Confirm the module responds to its power-status query."""
+        self._exchange(0x4007, timeout=timeout, lock_timeout=timeout)
+
+    def get_power_mode(self, *, timeout: float = 0.2) -> Info:
+        return self._exchange(0x4007, timeout=timeout)
 
     def set_power_mode(self, mode: int) -> CommandResult:
         _integer("power mode", mode, 0, 3)

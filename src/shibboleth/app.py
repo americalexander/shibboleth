@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import logging
 
-from .lifecycle import BackoffConfig
+from .lifecycle import BackoffConfig, HealthCheckConfig
 from .managed_driver import ManagedReceiverDriver
 from .mqtt import MQTTAdapter, MQTTConfig
 from .receiver.sr_h1000 import SRH1000Driver
@@ -31,6 +31,7 @@ class AppConfig:
     backoff: BackoffConfig | None = None
     log_level: str = "INFO"
     log_levels: dict[str, str] = field(default_factory=dict)
+    health_check: HealthCheckConfig | None = None
 
 
 class ReceiverApplication:
@@ -52,7 +53,9 @@ class ReceiverApplication:
 
         self.state = StateManager(driver.snapshot_state)
         driver.add_event_sink(self.state.apply)
-        self.managed_driver = ManagedReceiverDriver(driver, transport, config.backoff)
+        self.managed_driver = ManagedReceiverDriver(
+            driver, transport, config.backoff, config.health_check
+        )
         self.mqtt = MQTTAdapter(config.mqtt, self.managed_driver.driver, self.state.apply)
         self.state.add_listener(self.mqtt.publish_event)
         self.lifecycle.add_state_listener(self.mqtt.publish_connection_state)

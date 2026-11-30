@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from shibboleth.__main__ import configure_logging, main
 from shibboleth.config import ConfigError, load_config, parse_config
-from shibboleth.lifecycle import BackoffConfig
+from shibboleth.lifecycle import BackoffConfig, HealthCheckConfig
 
 
 def base(**receiver):
@@ -36,6 +36,15 @@ def test_reconnect_section():
     assert cfg.backoff == BackoffConfig(max_delay=30.0)
 
 
+def test_health_check_section():
+    cfg = parse_config(base(health_check={
+        "interval": 10, "timeout": 1, "inactivity_timeout": 45,
+    }))
+    assert cfg.health_check == HealthCheckConfig(
+        interval=10, timeout=1, inactivity_timeout=45,
+    )
+
+
 @pytest.mark.parametrize("mutate", [
     lambda d: d["mqtt"].update(hots="x"),
     lambda d: d["mqtt"].pop("host"),
@@ -46,6 +55,10 @@ def test_reconnect_section():
     lambda d: d["receiver"].update(type="nope"),
     lambda d: d["receiver"]["serial"].update(baudrate=True),
     lambda d: d["receiver"].update(reconnect={"initial_delay": 0}),
+    lambda d: d["receiver"].update(health_check={"timeout": float("inf")}),
+    lambda d: d["receiver"].update(health_check={
+        "interval": 10, "inactivity_timeout": 10,
+    }),
 ])
 def test_invalid_configs(mutate):
     data = base()

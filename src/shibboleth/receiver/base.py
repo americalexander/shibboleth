@@ -94,6 +94,10 @@ class BaseReceiverDriver(ReceiverDriver):
         if changed:
             logger.info("receiver model=%s state invalidated; values are last-known", self.capabilities.model)
 
+    def invalidate_state(self) -> None:
+        """Public lifecycle hook for invalidating stale receiver observations."""
+        self._invalidate_state()
+
     def _set_zone_field(self, zone: str, field: str, value) -> None:
         with self._event_lock:
             with self._lock:

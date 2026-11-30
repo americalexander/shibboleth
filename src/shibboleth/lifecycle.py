@@ -12,13 +12,33 @@ connection fails. The state machine handles:
 from __future__ import annotations
 
 import logging
+import math
 import threading
-import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HealthCheckConfig:
+    """Bounds for receiver response checks and state freshness."""
+
+    interval: float = 30.0
+    timeout: float = 2.0
+    inactivity_timeout: float = 120.0
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("interval", self.interval),
+            ("timeout", self.timeout),
+            ("inactivity_timeout", self.inactivity_timeout),
+        ):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite number greater than 0")
+        if self.inactivity_timeout <= self.interval:
+            raise ValueError("inactivity_timeout must be greater than interval")
 
 
 class ConnectionState(str, Enum):
