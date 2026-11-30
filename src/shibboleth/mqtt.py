@@ -37,6 +37,7 @@ import math
 import re
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Callable
@@ -265,7 +266,8 @@ class MQTTAdapter:
         if field not in table or not getattr(known[owner], field, False):
             raise CommandError(f"{label} {owner!r} does not support {_shorten(field)!r}")
 
-        state = self.driver.state
+        snapshot = getattr(self.driver, "snapshot_state", None)
+        state = snapshot() if snapshot is not None else deepcopy(self.driver.state)
         if not (state.connected and state.ready):
             raise CommandError("receiver is not connected")
 

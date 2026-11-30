@@ -203,7 +203,7 @@ class SRH1000Driver(BaseReceiverDriver):
                         and self._state.sources["sirius"].channel == info["channel"]
                         and self._state.sources["sirius"].extras.get("tune_completed", False)
                     )
-                    self._observe(opcode, info, tune_completed=completed)
+                self._observe(opcode, info, tune_completed=completed)
             else:
                 self._observe(opcode, info)
             return info
@@ -376,8 +376,7 @@ class SRH1000Driver(BaseReceiverDriver):
         return value
 
     def _observe(self, opcode: int, info: Info, *, tune_completed: bool = False) -> None:
-        with self._lock:
-            self._apply_observation(opcode, info, tune_completed=tune_completed)
+        self._apply_observation(opcode, info, tune_completed=tune_completed)
 
     def _apply_observation(self, opcode: int, info: Info, *, tune_completed: bool) -> None:
         if opcode == 0x4007:

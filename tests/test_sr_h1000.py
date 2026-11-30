@@ -121,7 +121,7 @@ def test_tune_payload_and_observed_channel_not_requested(monkeypatch):
     assert not state.extras["tune_completed"]
     assert result.confirmed and result.state_changed
     put(driver, 0x8004, b"\x00\x00\x2b")
-    assert state.extras["tune_completed"]
+    assert driver.state.sources["sirius"].extras["tune_completed"]
 
 
 def test_browse_and_other_channel_put_do_not_replace_current_metadata(monkeypatch):
@@ -235,9 +235,8 @@ def test_ready_and_gci_invalidate_retained_observations():
     put(driver, 0x8000, b"\x00")
     put(driver, 0x8004, b"\x00\x00\x2a")
     put(driver, 0x8004, b"\x04\x01\x32")
-    state = driver.state.sources["sirius"]
-    assert state.channel == 42
-    assert not state.extras["channel_valid"]
+    assert driver.state.sources["sirius"].channel == 42
+    assert not driver.state.sources["sirius"].extras["channel_valid"]
     put(driver, 0x8000, b"\x01")
     assert driver.state.connected and not driver.state.ready
     assert not driver._module_ready.is_set()

@@ -164,6 +164,12 @@ The key advantage: No Python process restart required. The daemon continues runn
 
 The receiver maintains a clear distinction between *device-confirmed* and *last-known* state:
 
+The receiver driver is the sole owner and writer of state. Its `state` property
+and the application's `StateManager.state` both return detached snapshots;
+`StateManager` does not keep a second mutable cache. It validates driver-applied
+events and relays them to consumers such as MQTT, so unsolicited protocol updates
+and command responses follow the same state-publication path.
+
 **Device-confirmed** (authoritative):
 - When `receiver.state.connected == True` and `receiver.state.ready == True`
 - Zone and source field values reflect the device's actual current state

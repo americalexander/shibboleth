@@ -41,16 +41,17 @@ class ReceiverApplication:
     """
 
     def __init__(self, config: AppConfig) -> None:
-        self.state = StateManager()
         transport = PySerialTransport(config.serial)
 
         if config.receiver_type == "sr_h1000":
-            driver = SRH1000Driver(transport, self.state.apply)
+            driver = SRH1000Driver(transport)
         elif config.receiver_type == "tx_sr706":
-            driver = TXSR706Driver(transport, self.state.apply)
+            driver = TXSR706Driver(transport)
         else:
             raise ValueError(f"unsupported receiver type: {config.receiver_type}")
 
+        self.state = StateManager(driver.snapshot_state)
+        driver.add_event_sink(self.state.apply)
         self.managed_driver = ManagedReceiverDriver(driver, transport, config.backoff)
         self.mqtt = MQTTAdapter(config.mqtt, self.managed_driver.driver, self.state.apply)
         self.state.add_listener(self.mqtt.publish_event)

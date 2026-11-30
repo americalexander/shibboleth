@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import threading
 import logging
+import threading
+from collections.abc import Callable
+from copy import deepcopy
 
 from ..contracts import ReceiverDriver, ReceiverEvent
 from ..models import ReceiverCapabilities, ReceiverState, SourceState, ZoneState
@@ -23,7 +25,11 @@ class BaseReceiverDriver(ReceiverDriver):
     stale cached values as current device state.
     """
 
-    def __init__(self, capabilities: ReceiverCapabilities, event_sink) -> None:
+    def __init__(
+        self,
+        capabilities: ReceiverCapabilities,
+        event_sink: Callable[[ReceiverEvent], None] | None = None,
+    ) -> None:
         self._capabilities = capabilities
         self._state = ReceiverState(
             connected=False,
@@ -31,8 +37,9 @@ class BaseReceiverDriver(ReceiverDriver):
             zones={zone: ZoneState() for zone in capabilities.zones},
             sources={source: SourceState() for source in capabilities.sources}
         )
-        self._event_sink = event_sink
+        self._event_sinks = [event_sink] if event_sink is not None else []
         self._lock = threading.RLock()
+        self._event_lock = threading.Lock()
 
     @property
     def capabilities(self) -> ReceiverCapabilities:
@@ -40,10 +47,19 @@ class BaseReceiverDriver(ReceiverDriver):
 
     @property
     def state(self) -> ReceiverState:
+        """Return a detached, consistent snapshot of receiver state."""
+        return self.snapshot_state()
+
+    def snapshot_state(self) -> ReceiverState:
+        """Return an isolated, internally consistent copy of receiver state."""
         with self._lock:
-            # State objects are mutable; a real application may prefer a
-            # deep-copy snapshot. For now this is a documented read model.
-            return self._state
+            return deepcopy(self._state)
+
+    def add_event_sink(self, event_sink: Callable[[ReceiverEvent], None]) -> None:
+        """Register a state-event consumer without replacing existing sinks."""
+        with self._lock:
+            if event_sink not in self._event_sinks:
+                self._event_sinks.append(event_sink)
 
     def _set_connected(self, value: bool, ready: bool | None = None) -> None:
         """Update connection/readiness status.
@@ -79,28 +95,34 @@ class BaseReceiverDriver(ReceiverDriver):
             logger.info("receiver model=%s state invalidated; values are last-known", self.capabilities.model)
 
     def _set_zone_field(self, zone: str, field: str, value) -> None:
-        with self._lock:
-            setattr(self._state.zones[zone], field, value)
-        self._emit(ReceiverEvent(zone=zone, field=field, value=value))
+        with self._event_lock:
+            with self._lock:
+                setattr(self._state.zones[zone], field, value)
+            self._emit(ReceiverEvent(zone=zone, field=field, value=value))
 
     def _set_zone_extra(self, zone: str, key: str, value) -> None:
-        with self._lock:
-            self._state.zones[zone].extras[key] = value
-        self._emit(ReceiverEvent(zone=zone, field=f"extras/{key}", value=value))
+        with self._event_lock:
+            with self._lock:
+                self._state.zones[zone].extras[key] = value
+            self._emit(ReceiverEvent(zone=zone, field=f"extras/{key}", value=value))
 
     def _set_source_field(self, source: str, field: str, value) -> None:
-        with self._lock:
-            setattr(self._state.sources[source], field, value)
-        self._emit(ReceiverEvent(zone=None, source=source, field=field, value=value))
+        with self._event_lock:
+            with self._lock:
+                setattr(self._state.sources[source], field, value)
+            self._emit(ReceiverEvent(zone=None, source=source, field=field, value=value))
 
     def _set_source_extra(self, source: str, key: str, value) -> None:
-        with self._lock:
-            self._state.sources[source].extras[key] = value
-        self._emit(ReceiverEvent(
-            zone=None, source=source, field=f"extras/{key}", value=value
-        ))
+        with self._event_lock:
+            with self._lock:
+                self._state.sources[source].extras[key] = value
+            self._emit(ReceiverEvent(
+                zone=None, source=source, field=f"extras/{key}", value=value
+            ))
 
     def _emit(self, event: ReceiverEvent) -> None:
         logger.debug("observed state zone=%s source=%s field=%s", event.zone, event.source, event.field)
-        if self._event_sink is not None:
-            self._event_sink(event)
+        with self._lock:
+            sinks = tuple(self._event_sinks)
+        for sink in sinks:
+            sink(event)
