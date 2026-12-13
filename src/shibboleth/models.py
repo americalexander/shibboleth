@@ -106,7 +106,7 @@ class ReceiverState:
     by the receiver.
     
     State convergence happens through:
-    1. Command acknowledgements (confirmed in CommandResult)
+    1. Command acknowledgments (confirmed in CommandResult)
     2. Query responses
     3. Unsolicited device updates (ISCP/SSP frames)
     """
@@ -134,7 +134,7 @@ class CommandResult:
 
     Semantics:
     - accepted: command was successfully transmitted to the device
-    - confirmed: device supplied a successful response/acknowledgement
+    - confirmed: device supplied a successful response/acknowledgment
     - state_changed: a device response or unsolicited update confirms a state change
     
     When accepted=True but confirmed=False, the state has not yet been updated

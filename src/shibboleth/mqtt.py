@@ -210,7 +210,7 @@ class MQTTAdapter:
             logger.error("MQTT publication failed mid=%s reason=%s", mid, reason_code)
         else:
             # All bridge publishes use QoS 0: completion is network transfer,
-            # not a broker acknowledgement or proof of downstream delivery.
+            # not a broker acknowledgment or proof of downstream delivery.
             logger.debug("MQTT QoS0 transmission completed mid=%s", mid)
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties) -> None:

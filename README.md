@@ -167,7 +167,7 @@ and command responses follow the same state-publication path.
 @dataclass(frozen=True)
 class CommandResult:
     accepted: bool      # Command was successfully transmitted to the device
-    confirmed: bool     # Device supplied a successful response/acknowledgement
+    confirmed: bool     # Device supplied a successful response/acknowledgment
     state_changed: bool # State converged via response or unsolicited update
     message: str        # Human-readable description
 ```
@@ -190,7 +190,7 @@ Downstream consumers should check `receiver.state.connected` and `receiver.state
 
 State becomes device-confirmed through three mechanisms:
 
-1. **Command acknowledgements**: Protocol-level confirmation (e.g., set power response)
+1. **Command acknowledgments**: Protocol-level confirmation (e.g., set power response)
 2. **Query responses**: Explicit status queries (e.g., GetPower opcode)
 3. **Unsolicited device updates**: Async notifications (ISCP Put events, SSP Put messages)
 
@@ -564,9 +564,9 @@ serial/MQTT connection failures are summarized at attempts 1, 2, 4, 8, ...
 with intervening failures at DEBUG. Each protocol transaction has local
 timing/context rather than shared mutable diagnostic state. MQTT logs
 distinguish queued publications and QoS-0 network transmission from broker
-acknowledgement or downstream delivery.
+acknowledgment or downstream delivery.
 
-### MQTT behaviour
+### MQTT behavior
 
 - **Commands** are published to `<base>/<zone>/<field>/set` and
   `<base>/sources/<source>/<field>/set`. Payloads are validated (booleans:
@@ -592,7 +592,7 @@ acknowledgement or downstream delivery.
 Do not force ISCP to imitate SSP.
 
 SSP has a binary link layer with framing, sequence numbers, checksums,
-acknowledgements, and retransmission. ISCP is an ASCII command/status stream
+acknowledgments, and retransmission. ISCP is an ASCII command/status stream
 with questions and unsolicited notifications. The common abstraction is the
 receiver semantic API, not the wire protocol.
 
@@ -672,6 +672,6 @@ must not be connected directly to true RS-232 voltage levels.
 Do not force ISCP to imitate SSP.
 
 SSP has a binary link layer with framing, sequence numbers, checksums,
-acknowledgements, and retransmission. ISCP is an ASCII command/status stream
+acknowledgments, and retransmission. ISCP is an ASCII command/status stream
 with questions and unsolicited notifications. The common abstraction is the
 receiver semantic API, not the wire protocol.
