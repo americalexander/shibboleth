@@ -58,7 +58,7 @@ class ConnectionState(str, Enum):
 class BackoffConfig:
     """Exponential backoff configuration.
 
-    Backoff sequence: 1s, 2s, 4s, 8s, 16s, 30s, 60s, 60s, ...
+    Backoff sequence: 1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s, ...
     with optional maximum retry interval.
     """
 
