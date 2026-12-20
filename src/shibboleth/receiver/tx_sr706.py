@@ -93,10 +93,14 @@ TX_SR706_CAPABILITIES = ReceiverCapabilities(
 class TXSR706Driver(BaseReceiverDriver):
     """Semantic TX-SR706 driver."""
 
-    def __init__(self, transport: SerialTransport, event_sink=None) -> None:
+    def __init__(
+        self, transport: SerialTransport, event_sink=None, *,
+        response_timeout: float = ISCPProtocol.RESPONSE_TIMEOUT,
+    ) -> None:
         super().__init__(TX_SR706_CAPABILITIES, event_sink)
         self.protocol = ISCPProtocol(
             transport, event_sink=self._handle_protocol_message, error_sink=self._link_failed,
+            response_timeout=response_timeout,
         )
 
     def _link_failed(self, error: BaseException) -> None:
@@ -338,7 +342,7 @@ class TXSR706Driver(BaseReceiverDriver):
         return self._step("XCT", direction)
 
     def query(
-        self, command: str, zone: str, *, timeout: float = ISCPProtocol.RESPONSE_TIMEOUT
+        self, command: str, zone: str, *, timeout: float | None = None
     ) -> ISCPMessage:
         supported = set(_ZONE_COMMANDS.get(zone, {}).values())
         if zone == "main":
@@ -346,7 +350,7 @@ class TXSR706Driver(BaseReceiverDriver):
             supported.update({"LTN", "RAS"})
         if command not in supported:
             raise ValueError(f"query {command} is not supported in zone: {zone}")
-        if timeout == ISCPProtocol.RESPONSE_TIMEOUT:
+        if timeout is None:
             message = self.protocol.transact(command, "QSTN")
         else:
             message = self.protocol.transact(command, "QSTN", timeout=timeout)
@@ -355,10 +359,13 @@ class TXSR706Driver(BaseReceiverDriver):
 
     def health_check(self, timeout: float) -> None:
         """Confirm the receiver responds to a bounded Main power query."""
-        self.query_power("main", timeout=timeout)
+        message = self.protocol.transact(
+            "PWR", "QSTN", timeout=timeout, total_timeout=timeout,
+        )
+        self.apply_message(message)
 
     def query_power(
-        self, zone: str, *, timeout: float = ISCPProtocol.RESPONSE_TIMEOUT
+        self, zone: str, *, timeout: float | None = None
     ) -> ISCPMessage:
         return self.query(self._zone_command(zone, "power"), zone, timeout=timeout)
 

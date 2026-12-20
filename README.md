@@ -94,6 +94,7 @@ On Windows, list ports with:
 ```yaml
 receiver:
   type: tx_sr706
+  response_timeout: 0.5  # Optional ISCP response wait in seconds
   serial:
     device: /dev/serial/by-id/usb-REPLACE-ME
 
@@ -121,6 +122,11 @@ Quote the password and make the file readable only by the service account.
 Unknown keys are rejected. See the
 [configuration reference](REFERENCE.md#configuration-reference) for
 reconnect, health-check, logging, and other options.
+
+The TX-SR706 response timeout applies to startup queries and ordinary commands.
+It defaults to 0.5 seconds and starts after transmission; increase it to
+`1.0` if hardware diagnostics show late replies. Health checks have a separate
+timeout. This setting does not apply to the SR-H1000.
 
 ## Run
 
@@ -243,6 +249,7 @@ and `mqtt.base_topic`.
 | `connection` stays in `opening_serial` or `backoff` | Serial path, adapter connection, and permission to open the port |
 | SR-H1000 never becomes `operational` | Power-cycle the radio after starting `shibboleth` |
 | Commands return `receiver is not connected` | Wait until `connection` is `operational` |
+| TX-SR706 repeatedly goes from `query_state` to `backoff` | Check the daemon's timeout/error log; for late ISCP replies, increase `receiver.response_timeout` (for example, to 1 second) |
 | No MQTT messages | Broker host, port, credentials, and topic prefix |
 
 ## Development

@@ -12,7 +12,7 @@ hardware testing.
 - Configuration type: `tx_sr706`; default serial profile: 9600 baud, 8N1,
   no flow control. Use a true RS-232 interface.
 - Import: `from shibboleth.receiver.tx_sr706 import TXSR706Driver`.
-- Constructor: `TXSR706Driver(transport, event_sink=None)`. The transport
+- Constructor: `TXSR706Driver(transport, event_sink=None, *, response_timeout=0.5)`. The transport
   implements the shared `SerialTransport` contract.
 - `zone` is exactly `"main"` or `"zone2"`. Methods without a zone argument
   operate on Main.
@@ -57,7 +57,7 @@ except for the optional timeout on `query_power`.
 
 | Python methods | Parameters and behavior | Main / Zone 2 ISCP |
 |----------------|-------------------------|-------------------|
-| `set_power(zone, on)`; `query_power(zone, *, timeout=0.05)` | Boolean; on=`01`, off=`00` | `PWR` / `ZPW` |
+| `set_power(zone, on)`; `query_power(zone, *, timeout=None)` | Boolean; on=`01`, off=`00`; omitted timeout uses the configured driver response timeout | `PWR` / `ZPW` |
 | `set_mute(zone, muted)`; `toggle_mute(zone)`; `query_mute(zone)` | Boolean; toggle sends `TG` | `AMT` / `ZMT` |
 | `set_volume(zone, value)`; `step_volume(zone, direction)`; `query_volume(zone)` | Number 0..100, rounded with Python `round()` to an integer, encoded as hex `00`..`64`; not a dB value | `MVL` / `ZVL` |
 | `set_source(zone, source)`; `query_source(zone)` | Input code from the list below | `SLI` / `SLZ` |
@@ -117,7 +117,7 @@ the receiver can apply a mode.
 
 | Method | Behavior |
 |--------|----------|
-| `query(command, zone, *, timeout=0.05)` | Sends `QSTN` for a supported command in the selected zone; returns an `ISCPMessage` and applies its status |
+| `query(command, zone, *, timeout=None)` | Sends `QSTN` for a supported command in the selected zone; returns an `ISCPMessage` and applies its status; omitted timeout uses the configured driver response timeout |
 | `query_all()` | Queries all zone fields, then sleep, speaker levels, display, dimmer, audio selector, resolution, late night, and Re-EQ; queries XM fields only if Main source is `31`; returns `None` |
 | `health_check(timeout)` | Bounded Main power query; returns `None` on success |
 | `start()` / `stop()` | Start/stop protocol I/O; stop invalidates connection/readiness |
@@ -126,7 +126,12 @@ the receiver can apply a mode.
 Generic `query` accepts only codes listed in the zone and Main-only tables
 that have queries. Action-only codes are not queryable. An `ISCPMessage`
 contains `unit_type`, `command`, and `parameter`; it also exposes
-`is_question`. The default response deadline is 50 ms.
+`is_question`. The default response timeout is 0.5 seconds, configurable through
+YAML `receiver.response_timeout` or the driver constructor. Normal commands
+and queries receive this full response budget after writing; waiting for another
+transaction is separately bounded by the same timeout. Explicit query timeouts
+override the response/lock budgets for that query only. Health checks instead
+share a total lock/response deadline and use the health-check timeout.
 
 `start()` alone does not mark the state ready. The lifecycle manager finishes
 initialization after refreshing the current epoch. Observing an OFF-to-ON

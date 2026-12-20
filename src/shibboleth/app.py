@@ -15,6 +15,7 @@ import logging
 from .lifecycle import BackoffConfig, HealthCheckConfig
 from .managed_driver import ManagedReceiverDriver
 from .mqtt import MQTTAdapter, MQTTConfig
+from .protocol.iscp import ISCPProtocol
 from .receiver.sr_h1000 import SRH1000Driver
 from .receiver.tx_sr706 import TXSR706Driver
 from .state import StateManager
@@ -32,6 +33,7 @@ class AppConfig:
     log_level: str = "INFO"
     log_levels: dict[str, str] = field(default_factory=dict)
     health_check: HealthCheckConfig | None = None
+    response_timeout: float = ISCPProtocol.RESPONSE_TIMEOUT
 
 
 class ReceiverApplication:
@@ -47,7 +49,7 @@ class ReceiverApplication:
         if config.receiver_type == "sr_h1000":
             driver = SRH1000Driver(transport)
         elif config.receiver_type == "tx_sr706":
-            driver = TXSR706Driver(transport)
+            driver = TXSR706Driver(transport, response_timeout=config.response_timeout)
         else:
             raise ValueError(f"unsupported receiver type: {config.receiver_type}")
 

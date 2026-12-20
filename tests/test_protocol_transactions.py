@@ -75,6 +75,143 @@ def test_iscp_transaction_lock_wait_is_bounded():
         protocol._tx_lock.release()
 
 
+def test_iscp_default_accepts_reply_delayed_beyond_50ms():
+    timers = []
+
+    def on_write(data, transport):
+        timer = threading.Timer(0.1, transport.inject, args=(b"!1PWR01\r",))
+        timers.append(timer)
+        timer.start()
+
+    protocol = ISCPProtocol(FakeTransport(on_write))
+    protocol.start()
+    try:
+        assert protocol.transact("PWR", "QSTN") == ISCPMessage("PWR", "01")
+    finally:
+        for timer in timers:
+            timer.join(1)
+        protocol.stop()
+
+
+@pytest.mark.parametrize("delay_phase", ["write", "lock"])
+def test_iscp_response_budget_starts_after_transmission(delay_phase):
+    timers = []
+
+    def on_write(data, transport):
+        if delay_phase == "write":
+            time.sleep(0.2)
+        timer = threading.Timer(0.2, transport.inject, args=(b"!1PWR01\r",))
+        timers.append(timer)
+        timer.start()
+
+    protocol = ISCPProtocol(FakeTransport(on_write))
+    protocol.start()
+    if delay_phase == "lock":
+        protocol._tx_lock.acquire()
+        timer = threading.Timer(0.2, protocol._tx_lock.release)
+        timers.append(timer)
+        timer.start()
+    try:
+        assert protocol.transact("PWR", "QSTN", timeout=0.3) == ISCPMessage("PWR", "01")
+    finally:
+        for timer in timers:
+            timer.join(1)
+        protocol.stop()
+
+
+def test_iscp_silence_times_out_and_late_reply_remains_unsolicited():
+    events = []
+    transport = FakeTransport()
+    protocol = ISCPProtocol(transport, response_timeout=0.02, event_sink=events.append)
+    protocol.start()
+    try:
+        with pytest.raises(ProtocolTimeout):
+            protocol.transact("PWR", "QSTN")
+        assert protocol._expected_command is None
+        protocol._feed(b"!1PWR01\r")
+        assert events == [ISCPMessage("PWR", "01")]
+        transport._on_write = lambda data, port: port.inject(b"!1PWR00\r")
+        assert protocol.transact("PWR", "QSTN", timeout=0.5) == ISCPMessage("PWR", "00")
+    finally:
+        protocol.stop()
+
+
+def test_tx_health_check_total_deadline_includes_transmission():
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    def on_write(data, transport):
+        time.sleep(0.15)
+
+    driver = TXSR706Driver(FakeTransport(on_write))
+    driver.start()
+    try:
+        with pytest.raises(ProtocolTimeout, match="total timeout"):
+            driver.health_check(0.05)
+    finally:
+        driver.stop()
+
+
+def test_tx_health_check_lock_wait_stays_bounded():
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    driver = TXSR706Driver(FakeTransport(), response_timeout=2)
+    driver.start()
+    driver.protocol._tx_lock.acquire()
+    started = time.monotonic()
+    try:
+        with pytest.raises(ProtocolTimeout, match="waiting to send"):
+            driver.health_check(0.02)
+        assert time.monotonic() - started < 0.5
+    finally:
+        driver.protocol._tx_lock.release()
+        driver.stop()
+
+
+def test_application_refresh_with_delayed_power_response_becomes_operational(monkeypatch):
+    from unittest.mock import MagicMock
+    from shibboleth.app import ReceiverApplication
+    from shibboleth.config import parse_config
+    from shibboleth.lifecycle import ConnectionState
+
+    timers = []
+
+    def on_write(data, transport):
+        command = data[2:5]
+        parameter = b"01" if command == b"PWR" else b"N/A"
+        timer = threading.Timer(
+            0.1 if command == b"PWR" else 0,
+            transport.inject, args=(b"!1" + command + parameter + b"\r",),
+        )
+        timers.append(timer)
+        timer.start()
+
+    transport = FakeTransport(on_write)
+    monkeypatch.setattr("shibboleth.app.PySerialTransport", lambda config: transport)
+    app = ReceiverApplication(parse_config({
+        "receiver": {"type": "tx_sr706", "serial": {"device": "test"}, "response_timeout": 0.5},
+        "mqtt": {"host": "test"},
+    }))
+    app.mqtt.client = MagicMock()
+    app.mqtt.client.publish.return_value.rc = 0
+    operational = threading.Event()
+    app.lifecycle.add_state_listener(
+        lambda state: operational.set() if state == ConnectionState.OPERATIONAL else None
+    )
+    app.managed_driver.start()
+    try:
+        assert operational.wait(3)
+        assert app.state.state.connected and app.state.state.ready
+        assert app.state.state.zones["main"].power.value == "on"
+        published = [(c.args[0], c.args[1]) for c in app.mqtt.client.publish.call_args_list]
+        assert ("receiver/main/power/state", "on") in published
+        assert ("receiver/connection", "operational") in published
+        assert ("receiver/connection", "backoff") not in published
+    finally:
+        app.managed_driver.stop()
+        for timer in timers:
+            timer.join(1)
+
+
 def test_ssp_transaction_handles_ack_response_and_put_event():
     events = []
 

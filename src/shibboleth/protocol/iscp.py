@@ -8,6 +8,8 @@ unsolicited notifications when state changes.
 
 from __future__ import annotations
 
+import math
+
 import threading
 import logging
 import time
@@ -112,7 +114,7 @@ class ISCPParser:
 class ISCPProtocol(StreamProtocol):
     """Continuous ISCP reader with serialized command transactions."""
 
-    RESPONSE_TIMEOUT = 0.050
+    RESPONSE_TIMEOUT = 0.5
 
     def __init__(
         self,
@@ -122,8 +124,11 @@ class ISCPProtocol(StreamProtocol):
         response_terminators: tuple[bytes, ...] = (CR, LF, b"\r\n", EOF),
         event_sink: Callable[[ISCPMessage], None] | None = None,
         error_sink: Callable[[BaseException], None] | None = None,
+        response_timeout: float = RESPONSE_TIMEOUT,
     ) -> None:
         super().__init__(transport, self._protocol_event)
+        self._validate_timeout(response_timeout)
+        self.response_timeout = response_timeout
         self.tx_terminator = tx_terminator
         self.parser = ISCPParser(response_terminators)
         self._event_sink = event_sink
@@ -170,8 +175,9 @@ class ISCPProtocol(StreamProtocol):
         command: str,
         parameter: str = "",
         *,
-        timeout: float = RESPONSE_TIMEOUT,
+        timeout: float | None = None,
         expected_parameter: str | None = None,
+        total_timeout: float | None = None,
     ) -> ISCPMessage:
         """Send a command/question and wait for its matching status message.
 
@@ -182,19 +188,29 @@ class ISCPProtocol(StreamProtocol):
         same-command unsolicited notification from being consumed as the
         response.
 
+        The response timeout starts after transport.write completes. Waiting
+        for another transaction has its own bounded budget of the same length;
+        serial transmission is bounded by the transport. total_timeout also
+        caps lock/response waits against a shared deadline for health checks.
+
         ISCP provides no transaction ID, so a same-command unsolicited status
         which is otherwise indistinguishable from the solicited response
         cannot be identified perfectly by the protocol layer.  In that case
         the caller should supply ``expected_parameter`` when the protocol
         semantics permit it.
         """
+        timeout = self.response_timeout if timeout is None else timeout
+        self._validate_timeout(timeout)
+        if total_timeout is not None:
+            self._validate_timeout(total_timeout)
         started = time.monotonic()
-        deadline = started + timeout
-        if not self._tx_lock.acquire(timeout=timeout):
+        deadline = None if total_timeout is None else started + total_timeout
+        lock_timeout = timeout if total_timeout is None else min(timeout, total_timeout)
+        if not self._tx_lock.acquire(timeout=lock_timeout):
             logger.warning("ISCP transaction lock timeout command=%s timeout=%.3fs", command, timeout)
             raise ProtocolTimeout(f"timed out waiting to send ISCP command {command}")
         try:
-            if deadline <= time.monotonic():
+            if deadline is not None and deadline <= time.monotonic():
                 raise ProtocolTimeout(f"ISCP command {command} expired before transmission")
             transaction = self._pending.create(self._pending_key)
             with self._response_lock:
@@ -203,7 +219,12 @@ class ISCPProtocol(StreamProtocol):
             try:
                 self._log_message("TX", ISCPMessage(command, parameter))
                 self.transport.write(self.encode(command, parameter))
-                response = transaction.wait(max(0.0, deadline - time.monotonic()))
+                response_timeout = timeout
+                if deadline is not None:
+                    response_timeout = min(timeout, deadline - time.monotonic())
+                    if response_timeout <= 0:
+                        raise ProtocolTimeout(f"ISCP command {command} exceeded total timeout")
+                response = transaction.wait(response_timeout)
                 logger.debug("ISCP transaction completed command=%s elapsed=%.3fs",
                              command, time.monotonic() - started)
                 return response
@@ -217,6 +238,11 @@ class ISCPProtocol(StreamProtocol):
                 self._pending.pop(self._pending_key)
         finally:
             self._tx_lock.release()
+
+    @staticmethod
+    def _validate_timeout(timeout: float) -> None:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("ISCP timeout must be a finite number greater than 0")
 
     def _feed(self, data: bytes) -> None:
         for message in self.parser.feed(data):

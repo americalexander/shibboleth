@@ -4,6 +4,7 @@ Example (TX-SR706)::
 
     receiver:
       type: tx_sr706
+      response_timeout: 0.5      # optional ISCP response wait after transmission
       serial:
         device: /dev/serial/by-id/usb-...
         baudrate: 9600          # optional; defaults per receiver type
@@ -34,6 +35,7 @@ default.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -43,6 +45,7 @@ import yaml
 from .app import AppConfig
 from .lifecycle import BackoffConfig, HealthCheckConfig
 from .mqtt import MQTTConfig
+from .protocol.iscp import ISCPProtocol
 from .transport import SerialConfig
 
 DEFAULT_BAUDRATES = {"sr_h1000": 57600, "tx_sr706": 9600}
@@ -68,7 +71,7 @@ def parse_config(data: Any) -> AppConfig:
     root = _mapping(data, "configuration", {"receiver", "mqtt", "logging"})
     receiver = _mapping(
         _require(root, "receiver", "configuration"),
-        "receiver", {"type", "serial", "reconnect", "health_check"},
+        "receiver", {"type", "serial", "reconnect", "health_check", "response_timeout"},
     )
     mqtt = _mapping(
         _require(root, "mqtt", "configuration"),
@@ -81,6 +84,14 @@ def parse_config(data: Any) -> AppConfig:
     if receiver_type not in DEFAULT_BAUDRATES:
         choices = ", ".join(sorted(DEFAULT_BAUDRATES))
         raise ConfigError(f"receiver.type must be one of: {choices}")
+
+    response_timeout = ISCPProtocol.RESPONSE_TIMEOUT
+    if "response_timeout" in receiver:
+        if receiver_type != "tx_sr706":
+            raise ConfigError("receiver.response_timeout is only supported for tx_sr706")
+        response_timeout = _number(receiver["response_timeout"], "receiver.response_timeout")
+        if not math.isfinite(response_timeout) or response_timeout <= 0:
+            raise ConfigError("receiver.response_timeout must be finite and greater than 0")
 
     serial = _mapping(
         _require(receiver, "serial", "receiver"),
@@ -171,6 +182,7 @@ def parse_config(data: Any) -> AppConfig:
         log_level=level,
         log_levels=log_levels,
         health_check=health_check,
+        response_timeout=response_timeout,
     )
 
 

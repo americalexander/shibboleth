@@ -45,6 +45,24 @@ def test_health_check_section():
     )
 
 
+def test_response_timeout_reaches_tx_driver():
+    from shibboleth.app import ReceiverApplication
+
+    app = ReceiverApplication(parse_config(base(response_timeout=0.75)))
+    assert app.driver.protocol.response_timeout == 0.75
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, "slow", None, float("inf"), float("nan")])
+def test_invalid_response_timeout(timeout):
+    with pytest.raises(ConfigError, match="receiver.response_timeout"):
+        parse_config(base(response_timeout=timeout))
+
+
+def test_response_timeout_is_tx_only():
+    with pytest.raises(ConfigError, match="only supported for tx_sr706"):
+        parse_config(base(type="sr_h1000", response_timeout=1))
+
+
 @pytest.mark.parametrize("mutate", [
     lambda d: d["mqtt"].update(hots="x"),
     lambda d: d["mqtt"].pop("host"),

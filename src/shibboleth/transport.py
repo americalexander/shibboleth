@@ -33,13 +33,17 @@ class PySerialTransport(SerialTransport):
         self.config = config
         self._serial: serial.Serial | None = None
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     @property
     def is_open(self) -> bool:
-        return bool(self._serial and self._serial.is_open)
+        with self._lock:
+            return bool(self._serial and self._serial.is_open)
 
     def open(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             if self.is_open:
                 return
             self._serial = serial.Serial(
@@ -57,26 +61,31 @@ class PySerialTransport(SerialTransport):
             logger.debug("serial opened device=%s baudrate=%d", self.config.device, self.config.baudrate)
 
     def close(self) -> None:
-        with self._lock:
-            if self._serial is not None:
-                self._serial.close()
+        with self._lifecycle_lock:
+            with self._lock:
+                port = self._serial
                 self._serial = None
+            if port is not None:
+                # Reject new I/O before waiting for in-flight reads and writes.
+                with self._write_lock, self._read_lock:
+                    port.close()
                 logger.debug("serial closed device=%s", self.config.device)
 
-    def write(self, data: bytes) -> None:
+    def _open_port(self) -> serial.Serial:
         with self._lock:
-            if not self.is_open:
+            if self._serial is None or not self._serial.is_open:
                 raise RuntimeError("serial transport is not open")
-            assert self._serial is not None
-            self._serial.write(data)
-            self._serial.flush()
+            return self._serial
+
+    def write(self, data: bytes) -> None:
+        with self._write_lock:
+            port = self._open_port()
+            if port.write(data) != len(data):
+                raise serial.SerialTimeoutException("serial write did not transmit the complete command")
 
     def read(self, size: int = 1) -> bytes:
-        with self._lock:
-            if not self.is_open:
-                raise RuntimeError("serial transport is not open")
-            assert self._serial is not None
-            return self._serial.read(size)
+        with self._read_lock:
+            return self._open_port().read(size)
 
     def read_until(self, terminator: bytes, size: int = 4096) -> bytes:
         """Read through a terminator.

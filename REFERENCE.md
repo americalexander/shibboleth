@@ -206,6 +206,7 @@ status 2.
 | `receiver.type` | yes | | `tx_sr706` or `sr_h1000` |
 | `receiver.serial.device` | yes | | Serial device, such as `/dev/serial/by-id/...` or `COM3` |
 | `receiver.serial.baudrate` | no | 9600 for `tx_sr706`; 57600 for `sr_h1000` | Positive integer |
+| `receiver.response_timeout` | no | 0.5 | TX-SR706 only; finite positive seconds for startup/ordinary ISCP responses, starting after transmission |
 | `receiver.reconnect.initial_delay` | no | 1 | Seconds; greater than 0 |
 | `receiver.reconnect.multiplier` | no | 2 | At least 1 |
 | `receiver.reconnect.max_delay` | no | 60 | Seconds; at least `initial_delay` |
@@ -227,6 +228,7 @@ Complete example:
 ```yaml
 receiver:
   type: tx_sr706
+  response_timeout: 0.5
   serial:
     device: /dev/serial/by-id/usb-...
     baudrate: 9600
@@ -253,6 +255,17 @@ logging:
   loggers:
     shibboleth.protocol.iscp: DEBUG
 ```
+
+ISCP waits for transaction ownership for at most the response timeout, then
+uses a fresh response budget after writing. Serial writes use a 1-second
+write timeout; they do not perform an unbounded output-buffer drain.
+Concurrent serial reads do not hold the write lock. Close prevents new I/O,
+waits for active read/write operations, and serializes reopening.
+
+Health checks retain a shared lock/response deadline from
+`receiver.health_check.timeout`; they do not inherit `receiver.response_timeout`.
+An in-progress serial write remains subject to its transport timeout and cannot
+be forcibly interrupted by the protocol deadline.
 
 ## MQTT reference
 
@@ -412,7 +425,8 @@ The sections below provide a shorter overview.
 * Serial transport: pyserial implementation behind a generic transport
   contract.
 * ISCP: stream parser and command builder, continuous reader, serialized
-  requests, 50-ms response timeout, and unsolicited status dispatch.
+  requests, configurable response timeout (0.5 seconds by default), and
+  unsolicited status dispatch.
 * SSP: frame builder and parser, byte stuffing, checksum, ACK/NACK handling,
   100-ms link timeout, up to three retransmissions, duplicate suppression,
   and asynchronous Put-message dispatch.
