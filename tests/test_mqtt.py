@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 import logging
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from shibboleth.models import PowerState, ReceiverState, ZoneState
 from shibboleth.mqtt import MQTTAdapter, MQTTConfig
 
@@ -58,6 +60,35 @@ def test_valid_command_reaches_driver():
     send(a, "receiver/main/volume/set", "42")
     assert a.driver.calls == [("set_volume", "main", 42.0)]
     assert errors(a) == []
+
+
+@pytest.mark.parametrize("field,payload", [
+    ("tuner_frequency", "100.55"),
+    ("tuner_frequency", "1234"),
+    ("tuner_frequency", "１２３４５"),
+    ("preset", "0"),
+    ("preset", "41"),
+    ("preset", "1.5"),
+])
+def test_invalid_tuner_command_reports_error_without_transmission(field, payload):
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    driver = TXSR706Driver(MagicMock())
+    driver._set_connected(True)
+    driver.protocol = MagicMock()
+    a = make(driver)
+    send(a, f"receiver/main/{field}/set", payload)
+    [error] = errors(a)
+    assert error["topic"] == f"receiver/main/{field}/set"
+    driver.protocol.transact.assert_not_called()
+
+
+@pytest.mark.parametrize("field,payload", [("tuner_frequency", "10055"), ("preset", "1")])
+def test_tuner_commands_require_capabilities(field, payload):
+    a = make()
+    send(a, f"receiver/main/{field}/set", payload)
+    assert "does not support" in errors(a)[0]["error"]
+    assert a.driver.calls == []
 
 
 def test_non_numeric_volume_publishes_error():

@@ -290,6 +290,8 @@ current. Any other value means they are last-known.
 | `<base>/<zone>/mute/set` | Boolean, as above | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/volume/set` | Number 0..100 | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/source/set` | Workbook input code, such as `10` or `31` | TX-SR706 `main`, `zone2` |
+| `<base>/<zone>/tuner_frequency/set` | Exactly five decimal digits; e.g. `10055` for FM 100.55 MHz or `00530` for AM 530 kHz | TX-SR706 `main`, `zone2` |
+| `<base>/<zone>/preset/set` | Integer 1..40; recalls an existing preset | TX-SR706 `main`, `zone2` |
 | `<base>/sources/sirius/power/set` | Boolean | SR-H1000 |
 | `<base>/sources/sirius/mute/set` | Boolean | SR-H1000 |
 | `<base>/sources/sirius/volume/set` | Integer gain in dB; range depends on generation | SR-H1000 |
@@ -302,6 +304,10 @@ and ready. Malformed, unsupported,
 out-of-range, and device-rejected commands are reported on `<base>/errors`;
 exceptions do not escape the MQTT callback. Advanced driver methods are not
 available over MQTT.
+
+Select the appropriate tuner input before setting a frequency or recalling a
+preset. Tuning does not implicitly change the input or store a station.
+The physical tuner is shared between Main and Zone 2.
 
 ### State topics
 
@@ -510,8 +516,9 @@ driver.set_resolution("720p")
 driver.query_xm_artist()
 ```
 
-All added controls are available through the Python driver API; this does not
-expand the MQTT command routing. Additional observed values are emitted as
+All listed controls are available through the Python driver API. MQTT exposes
+zone power, mute, volume, source, frequency tuning, and preset recall; other
+controls remain Python-only. Additional observed values are emitted as
 Main-zone `extras` (e.g. `sleep_minutes`, `subwoofer_level`, `resolution`,
 `xm_artist`) and are published by the existing MQTT state bridge.
 Relative operations match actual status rather than expecting an echo of

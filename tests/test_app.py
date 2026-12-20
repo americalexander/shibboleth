@@ -133,6 +133,48 @@ def test_mqtt_command_round_trip_updates_the_single_application_state(applicatio
     ]
 
 
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+@pytest.mark.parametrize("zone,field,payload,command,status,expected", [
+    ("main", "tuner_frequency", "10055", "TUN", "10055", "10055"),
+    ("zone2", "tuner_frequency", "00530", "TUZ", "00530", "00530"),
+    ("main", "preset", "40", "PRS", "28", 40),
+    ("zone2", "preset", "1", "PRZ", "01", 1),
+])
+def test_mqtt_tuner_command_round_trip(application, zone, field, payload, command, status, expected):
+    from types import SimpleNamespace
+
+    application.driver._set_connected(True)
+    application.driver.protocol.transact = MagicMock(return_value=ISCPMessage(command, status))
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic=f"receiver/{zone}/{field}/set", payload=payload.encode(), retain=False,
+    ))
+    assert getattr(application.state.state.zones[zone], field) == expected
+    application.driver.protocol.transact.assert_called_once_with(
+        command, status, expected_parameter=status,
+    )
+    published = [(c.args[0], c.args[1]) for c in application.mqtt.client.publish.call_args_list]
+    assert (f"receiver/{zone}/{field}/state", str(expected)) in published
+    assert not any(topic == "receiver/errors" for topic, _ in published)
+
+
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+@pytest.mark.parametrize("field,payload", [("tuner_frequency", "10055"), ("preset", "1")])
+@pytest.mark.parametrize("retained", [True, False])
+def test_tuner_commands_do_not_transmit_when_retained_or_unready(application, field, payload, retained):
+    from types import SimpleNamespace
+
+    application.driver._set_connected(True, ready=retained)
+    application.driver.protocol.transact = MagicMock()
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic=f"receiver/main/{field}/set", payload=payload.encode(), retain=retained,
+    ))
+    application.driver.protocol.transact.assert_not_called()
+    assert getattr(application.state.state.zones["main"], field) is None
+    published = [(c.args[0], c.args[1]) for c in application.mqtt.client.publish.call_args_list]
+    assert not any(topic == f"receiver/main/{field}/state" for topic, _ in published)
+    assert any(topic == "receiver/errors" for topic, _ in published) == (not retained)
+
+
 @pytest.mark.parametrize("application", ["sr_h1000"], indirect=True)
 def test_application_listener_failure_does_not_break_other_event_consumers(application, caplog):
     application.state.add_listener(

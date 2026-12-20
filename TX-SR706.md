@@ -168,14 +168,18 @@ false. Unknown/unavailable responses do not replace them with requested values.
 
 ## MQTT subset and examples
 
-Only zone `power`, `mute`, `volume`, and `source` setters are routed from MQTT.
+Zone `power`, `mute`, `volume`, `source`, `tuner_frequency`, and `preset`
+setters are routed from MQTT.
 All observed fields/extras can flow through the existing state bridge, but
-there are no MQTT endpoints for calibration, presets, listening modes, or
+there are no MQTT endpoints for calibration, preset storage, listening modes, or
 other advanced Python methods.
 
 ```sh
 mosquitto_pub -h mqtt.local -t home/onkyo/main/volume/set -m 20
 mosquitto_pub -h mqtt.local -t home/onkyo/zone2/source/set -m 80
+mosquitto_pub -h mqtt.local -t home/onkyo/main/source/set -m 24
+mosquitto_pub -h mqtt.local -t home/onkyo/main/tuner_frequency/set -m 10055
+mosquitto_pub -h mqtt.local -t home/onkyo/zone2/preset/set -m 3
 ```
 
 With an operational `ReceiverApplication`:

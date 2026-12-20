@@ -18,6 +18,8 @@ Examples:
     receiver/main/power/set              -> on
     receiver/main/volume/set             -> 35
     receiver/zone2/source/set            -> 10
+    receiver/main/tuner_frequency/set    -> 10055
+    receiver/zone2/preset/set            -> 3
     receiver/sources/sirius/power/set    -> on
     receiver/sources/sirius/channel/set  -> 42
 
@@ -107,12 +109,20 @@ def _parse_source_token(value: str) -> str:
     return value
 
 
-# field -> (payload parser, driver method). Capability attribute == field.
+def _parse_tuner_frequency(value: str) -> str:
+    if not re.fullmatch(r"[0-9]{5}", value):
+        raise CommandError("tuner frequency must contain five decimal digits")
+    return value
+
+
+# field -> (payload parser, driver method). tuner_frequency uses the tuner capability.
 _ZONE_COMMANDS = {
     "power": (_parse_bool, "set_power"),
     "mute": (_parse_bool, "set_mute"),
     "volume": (_parse_float, "set_volume"),
     "source": (_parse_source_token, "set_source"),
+    "tuner_frequency": (_parse_tuner_frequency, "set_tuner_frequency"),
+    "preset": (_parse_int, "set_preset"),
 }
 _SOURCE_COMMANDS = {
     "power": (_parse_bool, "set_source_power"),
@@ -263,7 +273,8 @@ class MQTTAdapter:
 
         if owner not in known:
             raise CommandError(f"unknown {label} {_shorten(owner)!r}")
-        if field not in table or not getattr(known[owner], field, False):
+        capability = "tuner" if field == "tuner_frequency" else field
+        if field not in table or not getattr(known[owner], capability, False):
             raise CommandError(f"{label} {owner!r} does not support {_shorten(field)!r}")
 
         snapshot = getattr(self.driver, "snapshot_state", None)

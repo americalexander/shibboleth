@@ -1,0 +1,375 @@
+# Home Assistant package; this is NOT a shibboleth daemon configuration.
+# Broker connection is configured through Home Assistant's MQTT integration.
+# Replace home/onkyo throughout if your MQTT base_topic differs.
+# Existing registered entities keep their IDs: rename them to the
+# default_entity_id values below, or update the media_player references.
+
+mqtt:
+  - switch:
+      name: "Main power"
+      unique_id: shibboleth_onkyo_main_power
+      default_entity_id: switch.onkyo_main_power
+      command_topic: home/onkyo/main/power/set
+      state_topic: home/onkyo/main/power/state
+      payload_on: "on"
+      payload_off: "off"
+      optimistic: false
+      retain: false
+      device: &onkyo_device
+        identifiers:
+          - shibboleth_onkyo
+        name: "Onkyo TX-SR706"
+        manufacturer: Onkyo
+        model: TX-SR706
+      availability_mode: all
+      availability: &onkyo_availability
+        - topic: home/onkyo/availability
+          payload_available: "online"
+          payload_not_available: "offline"
+        - topic: home/onkyo/connection
+          value_template: >-
+            {{ 'online' if value == 'operational' else 'offline' }}
+          payload_available: "online"
+          payload_not_available: "offline"
+
+  - switch:
+      name: "Main mute"
+      unique_id: shibboleth_onkyo_main_mute
+      default_entity_id: switch.onkyo_main_mute
+      command_topic: home/onkyo/main/mute/set
+      state_topic: home/onkyo/main/mute/state
+      payload_on: "on"
+      payload_off: "off"
+      state_on: "muted"
+      state_off: "unmuted"
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - number:
+      name: "Main volume"
+      unique_id: shibboleth_onkyo_main_volume
+      default_entity_id: number.onkyo_main_volume
+      command_topic: home/onkyo/main/volume/set
+      state_topic: home/onkyo/main/volume/state
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      icon: mdi:volume-high
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - select:
+      name: "Main input"
+      unique_id: shibboleth_onkyo_main_input
+      default_entity_id: select.onkyo_main_input
+      command_topic: home/onkyo/main/source/set
+      state_topic: home/onkyo/main/source/state
+      options:
+        - "VCR/DVR"
+        - "CBL/SAT"
+        - "GAME/TV"
+        - "AUX"
+        - "DVD"
+        - "TAPE"
+        - "PHONO"
+        - "CD"
+        - "FM"
+        - "AM"
+        - "TUNER"
+        - "MULTI CH"
+        - "XM"
+        - "SIRIUS"
+      value_template: &onkyo_input_state >-
+        {% set inputs = {
+          '00': 'VCR/DVR', '01': 'CBL/SAT', '02': 'GAME/TV', '03': 'AUX',
+          '10': 'DVD', '20': 'TAPE', '22': 'PHONO', '23': 'CD',
+          '24': 'FM', '25': 'AM', '26': 'TUNER', '30': 'MULTI CH',
+          '31': 'XM', '32': 'SIRIUS', '7F': 'OFF', '80': 'Follow Main'
+        } %}
+        {{ inputs.get(value, value) }}
+      command_template: &onkyo_input_command >-
+        {% set inputs = {
+          'VCR/DVR': '00', 'CBL/SAT': '01', 'GAME/TV': '02', 'AUX': '03',
+          'DVD': '10', 'TAPE': '20', 'PHONO': '22', 'CD': '23',
+          'FM': '24', 'AM': '25', 'TUNER': '26', 'MULTI CH': '30',
+          'XM': '31', 'SIRIUS': '32', 'OFF': '7F', 'Follow Main': '80'
+        } %}
+        {{ inputs[value] }}
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - switch:
+      name: "Zone 2 power"
+      unique_id: shibboleth_onkyo_zone2_power
+      default_entity_id: switch.onkyo_zone2_power
+      command_topic: home/onkyo/zone2/power/set
+      state_topic: home/onkyo/zone2/power/state
+      payload_on: "on"
+      payload_off: "off"
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - switch:
+      name: "Zone 2 mute"
+      unique_id: shibboleth_onkyo_zone2_mute
+      default_entity_id: switch.onkyo_zone2_mute
+      command_topic: home/onkyo/zone2/mute/set
+      state_topic: home/onkyo/zone2/mute/state
+      payload_on: "on"
+      payload_off: "off"
+      state_on: "muted"
+      state_off: "unmuted"
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - number:
+      name: "Zone 2 volume"
+      unique_id: shibboleth_onkyo_zone2_volume
+      default_entity_id: number.onkyo_zone2_volume
+      command_topic: home/onkyo/zone2/volume/set
+      state_topic: home/onkyo/zone2/volume/state
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      icon: mdi:volume-high
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - select:
+      name: "Zone 2 input"
+      unique_id: shibboleth_onkyo_zone2_input
+      default_entity_id: select.onkyo_zone2_input
+      command_topic: home/onkyo/zone2/source/set
+      state_topic: home/onkyo/zone2/source/state
+      options:
+        - "VCR/DVR"
+        - "CBL/SAT"
+        - "GAME/TV"
+        - "AUX"
+        - "DVD"
+        - "TAPE"
+        - "PHONO"
+        - "CD"
+        - "FM"
+        - "AM"
+        - "TUNER"
+        - "XM"
+        - "SIRIUS"
+        - "OFF"
+        - "Follow Main"
+      value_template: *onkyo_input_state
+      command_template: *onkyo_input_command
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  # Select FM or AM first. FM 100.55 MHz = 10055; AM 530 kHz = 00530.
+  - text:
+      name: "Main tuner frequency"
+      unique_id: shibboleth_onkyo_main_tuner_frequency
+      default_entity_id: text.onkyo_main_tuner_frequency
+      command_topic: home/onkyo/main/tuner_frequency/set
+      state_topic: home/onkyo/main/tuner_frequency/state
+      min: 5
+      max: 5
+      pattern: "^[0-9]{5}$"
+      mode: text
+      icon: mdi:radio
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - number:
+      name: "Main tuner preset"
+      unique_id: shibboleth_onkyo_main_preset
+      default_entity_id: number.onkyo_main_preset
+      command_topic: home/onkyo/main/preset/set
+      command_template: "{{ value | int }}"
+      state_topic: home/onkyo/main/preset/state
+      min: 1
+      max: 40
+      step: 1
+      mode: box
+      icon: mdi:radio
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - text:
+      name: "Zone 2 tuner frequency"
+      unique_id: shibboleth_onkyo_zone2_tuner_frequency
+      default_entity_id: text.onkyo_zone2_tuner_frequency
+      command_topic: home/onkyo/zone2/tuner_frequency/set
+      state_topic: home/onkyo/zone2/tuner_frequency/state
+      min: 5
+      max: 5
+      pattern: "^[0-9]{5}$"
+      mode: text
+      icon: mdi:radio
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - number:
+      name: "Zone 2 tuner preset"
+      unique_id: shibboleth_onkyo_zone2_preset
+      default_entity_id: number.onkyo_zone2_preset
+      command_topic: home/onkyo/zone2/preset/set
+      command_template: "{{ value | int }}"
+      state_topic: home/onkyo/zone2/preset/state
+      min: 1
+      max: 40
+      step: 1
+      mode: box
+      icon: mdi:radio
+      optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  # Universal Media Player expects a 0..1 volume attribute, not 0..100.
+  - sensor:
+      name: "Main volume level"
+      unique_id: shibboleth_onkyo_main_volume_level
+      default_entity_id: sensor.onkyo_main_volume_level
+      state_topic: home/onkyo/main/volume/state
+      value_template: "{{ (value | float) / 100 }}"
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - sensor:
+      name: "Zone 2 volume level"
+      unique_id: shibboleth_onkyo_zone2_volume_level
+      default_entity_id: sensor.onkyo_zone2_volume_level
+      state_topic: home/onkyo/zone2/volume/state
+      value_template: "{{ (value | float) / 100 }}"
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+media_player:
+  - platform: universal
+    name: "Onkyo Main"
+    unique_id: shibboleth_onkyo_main_player
+    device_class: receiver
+    state_template: "{{ states('switch.onkyo_main_power') }}"
+    commands:
+      turn_on:
+        action: switch.turn_on
+        target:
+          entity_id: switch.onkyo_main_power
+      turn_off:
+        action: switch.turn_off
+        target:
+          entity_id: switch.onkyo_main_power
+      volume_set:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_main_volume
+        data:
+          value: "{{ (volume_level * 100) | round(0) | int }}"
+      volume_up:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_main_volume
+        data:
+          value: "{{ [100, (states('number.onkyo_main_volume') | float) + 1] | min }}"
+      volume_down:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_main_volume
+        data:
+          value: "{{ [0, (states('number.onkyo_main_volume') | float) - 1] | max }}"
+      volume_mute:
+        action: "{{ 'switch.turn_on' if is_volume_muted else 'switch.turn_off' }}"
+        target:
+          entity_id: switch.onkyo_main_mute
+      select_source:
+        action: select.select_option
+        target:
+          entity_id: select.onkyo_main_input
+        data:
+          option: "{{ source }}"
+    attributes:
+      state: switch.onkyo_main_power
+      is_volume_muted: switch.onkyo_main_mute
+      volume_level: sensor.onkyo_main_volume_level
+      source: select.onkyo_main_input
+      source_list: select.onkyo_main_input|options
+
+  - platform: universal
+    name: "Onkyo Zone 2"
+    unique_id: shibboleth_onkyo_zone2_player
+    device_class: receiver
+    state_template: "{{ states('switch.onkyo_zone2_power') }}"
+    commands:
+      turn_on:
+        action: switch.turn_on
+        target:
+          entity_id: switch.onkyo_zone2_power
+      turn_off:
+        action: switch.turn_off
+        target:
+          entity_id: switch.onkyo_zone2_power
+      volume_set:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_zone2_volume
+        data:
+          value: "{{ (volume_level * 100) | round(0) | int }}"
+      volume_up:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_zone2_volume
+        data:
+          value: "{{ [100, (states('number.onkyo_zone2_volume') | float) + 1] | min }}"
+      volume_down:
+        action: number.set_value
+        target:
+          entity_id: number.onkyo_zone2_volume
+        data:
+          value: "{{ [0, (states('number.onkyo_zone2_volume') | float) - 1] | max }}"
+      volume_mute:
+        action: "{{ 'switch.turn_on' if is_volume_muted else 'switch.turn_off' }}"
+        target:
+          entity_id: switch.onkyo_zone2_mute
+      select_source:
+        action: select.select_option
+        target:
+          entity_id: select.onkyo_zone2_input
+        data:
+          option: "{{ source }}"
+    attributes:
+      state: switch.onkyo_zone2_power
+      is_volume_muted: switch.onkyo_zone2_mute
+      volume_level: sensor.onkyo_zone2_volume_level
+      source: select.onkyo_zone2_input
+      source_list: select.onkyo_zone2_input|options

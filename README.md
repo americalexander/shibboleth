@@ -192,6 +192,50 @@ Do not publish `/set` commands with the retain flag; `shibboleth` ignores
 retained commands. See the [MQTT reference](REFERENCE.md#mqtt-reference) for
 all topics, payloads, and value formats.
 
+## Home Assistant
+
+[home-assistant.yaml](home-assistant.yaml) is a Home Assistant package with
+power, mute, volume, friendly input selectors, frequency tuning, and preset
+selection for Main and Zone 2, plus
+one Universal Media Player per zone. It is not a shibboleth daemon config.
+
+Connect Home Assistant's MQTT integration to the same broker, copy the package
+next to Home Assistant's `configuration.yaml`, and merge this into its existing
+`homeassistant` section:
+
+```yaml
+homeassistant:
+  packages:
+    onkyo: !include home-assistant.yaml
+```
+
+Replace any earlier manually configured Onkyo MQTT entities with this package;
+do not configure the same unique IDs twice. The package specifies default entity
+IDs used by the media players. Existing registered entities keep their old IDs:
+rename them in Home Assistant to match the package, or update the media-player
+references. Check configuration and restart Home Assistant.
+
+- Both zones require broker availability and `connection=operational`.
+- Controls wait for observed state and never retain command messages.
+- Media-player volume uses 0..1; MQTT volume controls use 0..100. The package
+  converts both directions and bounds volume-up/down at 0 and 100.
+- Input labels use the workbook defaults. To customize them, update both
+  mapping templates and the relevant `options` lists. Satellite inputs require
+  compatible accessories. `SIRIUS` is the Onkyo's native selector, not an
+  automatic audio route from an external SR-H1000.
+- Zone 2 omits MULTI CH and adds OFF and Follow Main.
+- Tuner controls are separate text/number entities: select FM or AM first,
+  then enter five digits (`10055` = FM 100.55 MHz, `00530` = AM 530 kHz),
+  or recall preset 1..40. The receiver shares its tuner between zones, so
+  changing one zone's station may affect the other. Preset storage and
+  seek/step commands are not exposed through this package.
+- The media players expose power, volume, mute, and input selection only;
+  they do not invent playback, track controls, or artwork. Their state reflects
+  receiver power, not whether audio is playing.
+
+See Home Assistant's [Universal Media Player documentation](https://www.home-assistant.io/integrations/universal/)
+for adding playback-capable child entities later.
+
 ## First hardware test
 
 1. Start the broker and subscribe to `<base>/#`.

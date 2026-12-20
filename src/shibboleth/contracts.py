@@ -100,6 +100,12 @@ class ReceiverDriver(ABC):
     def set_source_channel(self, source: str, channel: int) -> CommandResult:
         raise NotImplementedError
 
+    def set_tuner_frequency(self, zone: str, frequency: str) -> CommandResult:
+        raise NotImplementedError
+
+    def set_preset(self, zone: str, preset: int) -> CommandResult:
+        raise NotImplementedError
+
     def query_all(self) -> None:
         """Refresh state from the device.
 
