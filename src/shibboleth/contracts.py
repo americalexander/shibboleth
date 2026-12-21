@@ -84,6 +84,9 @@ class ReceiverDriver(ABC):
     def set_volume(self, zone: str, value: float) -> CommandResult:
         raise NotImplementedError
 
+    def step_volume(self, zone: str, direction: str) -> CommandResult:
+        raise NotImplementedError
+
     @abstractmethod
     def set_source(self, zone: str, source: str) -> CommandResult:
         raise NotImplementedError

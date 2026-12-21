@@ -65,6 +65,30 @@ mqtt:
       availability_mode: all
       availability: *onkyo_availability
 
+  - button:
+      name: "Main volume up"
+      unique_id: shibboleth_onkyo_main_volume_up
+      default_entity_id: button.onkyo_main_volume_up
+      command_topic: home/onkyo/main/volume_step/set
+      payload_press: "up"
+      icon: mdi:volume-plus
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - button:
+      name: "Main volume down"
+      unique_id: shibboleth_onkyo_main_volume_down
+      default_entity_id: button.onkyo_main_volume_down
+      command_topic: home/onkyo/main/volume_step/set
+      payload_press: "down"
+      icon: mdi:volume-minus
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
   - select:
       name: "Main input"
       unique_id: shibboleth_onkyo_main_input
@@ -150,6 +174,30 @@ mqtt:
       mode: slider
       icon: mdi:volume-high
       optimistic: false
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - button:
+      name: "Zone 2 volume up"
+      unique_id: shibboleth_onkyo_zone2_volume_up
+      default_entity_id: button.onkyo_zone2_volume_up
+      command_topic: home/onkyo/zone2/volume_step/set
+      payload_press: "up"
+      icon: mdi:volume-plus
+      retain: false
+      device: *onkyo_device
+      availability_mode: all
+      availability: *onkyo_availability
+
+  - button:
+      name: "Zone 2 volume down"
+      unique_id: shibboleth_onkyo_zone2_volume_down
+      default_entity_id: button.onkyo_zone2_volume_down
+      command_topic: home/onkyo/zone2/volume_step/set
+      payload_press: "down"
+      icon: mdi:volume-minus
       retain: false
       device: *onkyo_device
       availability_mode: all
@@ -297,17 +345,13 @@ media_player:
         data:
           value: "{{ (volume_level * 100) | round(0) | int }}"
       volume_up:
-        action: number.set_value
+        action: button.press
         target:
-          entity_id: number.onkyo_main_volume
-        data:
-          value: "{{ [100, (states('number.onkyo_main_volume') | float) + 1] | min }}"
+          entity_id: button.onkyo_main_volume_up
       volume_down:
-        action: number.set_value
+        action: button.press
         target:
-          entity_id: number.onkyo_main_volume
-        data:
-          value: "{{ [0, (states('number.onkyo_main_volume') | float) - 1] | max }}"
+          entity_id: button.onkyo_main_volume_down
       volume_mute:
         action: "{{ 'switch.turn_on' if is_volume_muted else 'switch.turn_off' }}"
         target:
@@ -346,17 +390,13 @@ media_player:
         data:
           value: "{{ (volume_level * 100) | round(0) | int }}"
       volume_up:
-        action: number.set_value
+        action: button.press
         target:
-          entity_id: number.onkyo_zone2_volume
-        data:
-          value: "{{ [100, (states('number.onkyo_zone2_volume') | float) + 1] | min }}"
+          entity_id: button.onkyo_zone2_volume_up
       volume_down:
-        action: number.set_value
+        action: button.press
         target:
-          entity_id: number.onkyo_zone2_volume
-        data:
-          value: "{{ [0, (states('number.onkyo_zone2_volume') | float) - 1] | max }}"
+          entity_id: button.onkyo_zone2_volume_down
       volume_mute:
         action: "{{ 'switch.turn_on' if is_volume_muted else 'switch.turn_off' }}"
         target:

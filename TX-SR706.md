@@ -168,7 +168,8 @@ false. Unknown/unavailable responses do not replace them with requested values.
 
 ## MQTT subset and examples
 
-Zone `power`, `mute`, `volume`, `source`, `tuner_frequency`, and `preset`
+Zone `power`, `mute`, `volume`, `volume_step` (`up`/`down`), `source`,
+`tuner_frequency`, and `preset`
 setters are routed from MQTT.
 All observed fields/extras can flow through the existing state bridge, but
 there are no MQTT endpoints for calibration, preset storage, listening modes, or

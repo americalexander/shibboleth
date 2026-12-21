@@ -195,7 +195,8 @@ all topics, payloads, and value formats.
 ## Home Assistant
 
 [home-assistant.yaml](home-assistant.yaml) is a Home Assistant package with
-power, mute, volume, friendly input selectors, frequency tuning, and preset
+power, mute, volume (absolute and up/down buttons), friendly input selectors,
+frequency tuning, and preset
 selection for Main and Zone 2, plus
 one Universal Media Player per zone. It is not a shibboleth daemon config.
 
@@ -218,7 +219,8 @@ references. Check configuration and restart Home Assistant.
 - Both zones require broker availability and `connection=operational`.
 - Controls wait for observed state and never retain command messages.
 - Media-player volume uses 0..1; MQTT volume controls use 0..100. The package
-  converts both directions and bounds volume-up/down at 0 and 100.
+  converts the absolute level in both directions. Volume up/down are separate
+  buttons (one receiver step per press) that the media players also use.
 - Input labels use the workbook defaults. To customize them, update both
   mapping templates and the relevant `options` lists. Satellite inputs require
   compatible accessories. `SIRIUS` is the Onkyo's native selector, not an

@@ -175,6 +175,36 @@ def test_tuner_commands_do_not_transmit_when_retained_or_unready(application, fi
     assert any(topic == "receiver/errors" for topic, _ in published) == (not retained)
 
 
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+@pytest.mark.parametrize("zone,command", [("main", "MVL"), ("zone2", "ZVL")])
+@pytest.mark.parametrize("payload,parameter", [("up", "UP"), ("DOWN", "DOWN")])
+def test_mqtt_volume_step_sends_relative_command(application, zone, command, payload, parameter):
+    from types import SimpleNamespace
+
+    application.driver._set_connected(True)
+    application.driver.protocol.transact = MagicMock(return_value=ISCPMessage(command, "32"))
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic=f"receiver/{zone}/volume_step/set", payload=payload.encode(), retain=False,
+    ))
+    application.driver.protocol.transact.assert_called_once_with(
+        command, parameter, expected_parameter=None,
+    )
+
+
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+def test_mqtt_volume_step_rejects_other_payloads(application):
+    from types import SimpleNamespace
+
+    application.driver._set_connected(True)
+    application.driver.protocol.transact = MagicMock()
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic="receiver/main/volume_step/set", payload=b"loud", retain=False,
+    ))
+    application.driver.protocol.transact.assert_not_called()
+    published = [c.args[0] for c in application.mqtt.client.publish.call_args_list]
+    assert "receiver/errors" in published
+
+
 @pytest.mark.parametrize("application", ["sr_h1000"], indirect=True)
 def test_application_listener_failure_does_not_break_other_event_consumers(application, caplog):
     application.state.add_listener(

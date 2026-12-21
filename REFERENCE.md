@@ -289,6 +289,7 @@ current. Any other value means they are last-known.
 | `<base>/<zone>/power/set` | `on`, `off`, `true`, `false`, `1`, `0` | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/mute/set` | Boolean, as above | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/volume/set` | Number 0..100 | TX-SR706 `main`, `zone2` |
+| `<base>/<zone>/volume_step/set` | `up` or `down`; one receiver volume step; no state topic | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/source/set` | Workbook input code, such as `10` or `31` | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/tuner_frequency/set` | Exactly five decimal digits; e.g. `10055` for FM 100.55 MHz or `00530` for AM 530 kHz | TX-SR706 `main`, `zone2` |
 | `<base>/<zone>/preset/set` | Integer 1..40; recalls an existing preset | TX-SR706 `main`, `zone2` |
