@@ -29,7 +29,7 @@ from ..models import (
     ZoneCapabilities,
 )
 from ..protocol.iscp import ISCPMessage, ISCPProtocol
-from ..protocol.base import ProtocolMessageError
+from ..protocol.base import ProtocolMessageError, ProtocolTimeout
 from .base import BaseReceiverDriver
 
 
@@ -135,6 +135,29 @@ class TXSR706Driver(BaseReceiverDriver):
             state_changed=changed,
         )
 
+    def _command_with_query(
+        self, command: str, parameter: str, *, expected: str | None = None
+    ) -> CommandResult:
+        """Send a command the receiver does not acknowledge, then read it back.
+
+        The TX-SR706 sends no status reply to TUN/PRS (or TUZ/PRZ) commands, but
+        it does answer their QSTN. The query is therefore the confirmation.
+        """
+        self.protocol.send(command, parameter)
+        try:
+            message = self.protocol.transact(command, "QSTN")
+        except ProtocolTimeout:
+            logger.warning("TX-SR706 command=%s sent but readback timed out", command)
+            return CommandResult(accepted=True, message=f"{command}{parameter}: not confirmed")
+        changed = self.apply_message(message)
+        confirmed = expected is None or message.parameter.upper() == expected.upper()
+        logger.info("TX-SR706 command=%s accepted=True confirmed=%s state_changed=%s",
+                    command, confirmed, changed)
+        return CommandResult(
+            accepted=True, message=f"{command}{parameter}",
+            confirmed=confirmed, state_changed=changed,
+        )
+
     def _action(self, command: str, parameter: str) -> CommandResult:
         self.protocol.send(command, parameter)
         logger.info("TX-SR706 action=%s accepted=True confirmed=False", command)
@@ -230,17 +253,24 @@ class TXSR706Driver(BaseReceiverDriver):
         command = self._zone_command(zone, "tuner_frequency")
         if not re.fullmatch(r"[0-9]{5}", frequency):
             raise ValueError("tuner frequency must contain five decimal digits")
-        return self._command(command, frequency)
+        return self._command_with_query(command, frequency, expected=frequency)
 
     def step_tuner_frequency(self, zone: str, direction: str) -> CommandResult:
-        return self._step(self._zone_command(zone, "tuner_frequency"), direction)
+        return self._command_with_query(
+            self._zone_command(zone, "tuner_frequency"),
+            self._choice(direction, {"up": "UP", "down": "DOWN"}),
+        )
 
     def set_preset(self, zone: str, preset: int) -> CommandResult:
         command = self._zone_command(zone, "preset")
-        return self._command(command, f"{self._integer(preset, 1, 40):02X}")
+        parameter = f"{self._integer(preset, 1, 40):02X}"
+        return self._command_with_query(command, parameter, expected=parameter)
 
     def step_preset(self, zone: str, direction: str) -> CommandResult:
-        return self._step(self._zone_command(zone, "preset"), direction)
+        return self._command_with_query(
+            self._zone_command(zone, "preset"),
+            self._choice(direction, {"up": "UP", "down": "DOWN"}),
+        )
 
     def store_preset(self, preset: int) -> CommandResult:
         return self._action("PRM", f"{self._integer(preset, 1, 40):02X}")

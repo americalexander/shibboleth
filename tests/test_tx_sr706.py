@@ -34,10 +34,6 @@ def driver():
     ("set_volume", ("zone2", 100), "ZVL", "64", "64"),
     ("set_source", ("main", "30"), "SLI", "30", "30"),
     ("set_source", ("zone2", "80"), "SLZ", "80", "80"),
-    ("set_tuner_frequency", ("main", "10055"), "TUN", "10055", "10055"),
-    ("set_tuner_frequency", ("zone2", "01341"), "TUZ", "01341", "01341"),
-    ("set_preset", ("main", 40), "PRS", "28", "28"),
-    ("set_preset", ("zone2", 1), "PRZ", "01", "01"),
     ("set_listening_mode", ("8c",), "LMD", "8C", "8C"),
     ("set_sleep", (90,), "SLP", "5A", "5A"),
     ("set_sleep", (None,), "SLP", "OFF", "OFF"),
@@ -70,10 +66,6 @@ def test_absolute_commands(driver, method, args, command, parameter, status):
     ("step_volume", ("main", "up"), "MVL", "UP", "32"),
     ("step_volume", ("zone2", "down"), "ZVL", "DOWN", "31"),
     ("step_source", ("down",), "SLI", "DOWN", "10"),
-    ("step_tuner_frequency", ("main", "up"), "TUN", "UP", "10050"),
-    ("step_tuner_frequency", ("zone2", "down"), "TUZ", "DOWN", "09000"),
-    ("step_preset", ("main", "up"), "PRS", "UP", "02"),
-    ("step_preset", ("zone2", "down"), "PRZ", "DOWN", "01"),
     ("step_listening_mode", ("up",), "LMD", "UP", "40"),
     ("cycle_listening_mode", ("movie",), "LMD", "MOVIE", "42"),
     ("cycle_listening_mode", ("music",), "LMD", "MUSIC", "81"),
@@ -97,6 +89,31 @@ def test_relative_commands_accept_actual_status(driver, method, args, command, p
         command, parameter, expected_parameter=None
     )
     assert result.confirmed
+
+
+@pytest.mark.parametrize("method,args,command,parameter,status,confirmed", [
+    ("set_tuner_frequency", ("main", "10055"), "TUN", "10055", "10055", True),
+    ("set_tuner_frequency", ("zone2", "01341"), "TUZ", "01341", "01341", True),
+    ("set_tuner_frequency", ("main", "10055"), "TUN", "10055", "10050", False),
+    ("set_preset", ("main", 40), "PRS", "28", "28", True),
+    ("set_preset", ("zone2", 1), "PRZ", "01", "01", True),
+    ("step_tuner_frequency", ("main", "up"), "TUN", "UP", "10050", True),
+    ("step_preset", ("zone2", "down"), "PRZ", "DOWN", "01", True),
+])
+def test_unannounced_tuner_commands_confirm_by_query(
+    driver, method, args, command, parameter, status, confirmed
+):
+    driver.protocol.transact.return_value = ISCPMessage(command, status)
+    result = getattr(driver, method)(*args)
+    driver.protocol.send.assert_called_once_with(command, parameter)
+    driver.protocol.transact.assert_called_once_with(command, "QSTN")
+    assert result.accepted and result.confirmed is confirmed
+
+
+def test_unannounced_tuner_command_without_readback_is_unconfirmed(driver):
+    driver.protocol.transact.side_effect = ProtocolTimeout("silent")
+    result = driver.set_tuner_frequency("main", "10010")
+    assert result.accepted and not result.confirmed
 
 
 @pytest.mark.parametrize("method,args,command,parameter", [

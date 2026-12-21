@@ -144,14 +144,14 @@ def test_mqtt_tuner_command_round_trip(application, zone, field, payload, comman
     from types import SimpleNamespace
 
     application.driver._set_connected(True)
+    application.driver.protocol.send = MagicMock()
     application.driver.protocol.transact = MagicMock(return_value=ISCPMessage(command, status))
     application.mqtt._on_message(None, None, SimpleNamespace(
         topic=f"receiver/{zone}/{field}/set", payload=payload.encode(), retain=False,
     ))
     assert getattr(application.state.state.zones[zone], field) == expected
-    application.driver.protocol.transact.assert_called_once_with(
-        command, status, expected_parameter=status,
-    )
+    application.driver.protocol.send.assert_called_once_with(command, status)
+    application.driver.protocol.transact.assert_called_once_with(command, "QSTN")
     published = [(c.args[0], c.args[1]) for c in application.mqtt.client.publish.call_args_list]
     assert (f"receiver/{zone}/{field}/state", str(expected)) in published
     assert not any(topic == "receiver/errors" for topic, _ in published)

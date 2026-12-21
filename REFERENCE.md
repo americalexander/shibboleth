@@ -309,6 +309,13 @@ Select the appropriate tuner input before setting a frequency or recalling a
 preset. Tuning does not implicitly change the input or store a station.
 The physical tuner is shared between Main and Zone 2.
 
+The TX-SR706 sends no status reply to `TUN`/`TUZ`/`PRS`/`PRZ` commands and does
+not announce changes made from the remote. The driver sends the command and then
+confirms it by querying (`QSTN`), which the receiver does answer. A readback
+that differs from the request (for example a frequency snapped to the tuning
+grid) or that times out leaves the command accepted but unconfirmed. Changes made
+at the front panel or remote are only seen on the next query or refresh.
+
 ### State topics
 
 | Topic | Notes |
