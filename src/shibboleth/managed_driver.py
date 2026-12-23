@@ -57,6 +57,7 @@ class ManagedReceiverDriver:
         self.health_check_config = health_check_config or HealthCheckConfig()
         self._last_health_success: float | None = None
         self._operational_epoch: int | None = None
+        self._last_standby_probe: float | None = None
         self._runner_thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -141,6 +142,8 @@ class ManagedReceiverDriver:
                         self._handle_query_state()
                     elif state == ConnectionState.OPERATIONAL:
                         self._handle_operational()
+                    elif state == ConnectionState.STANDBY:
+                        self._handle_standby()
                     elif state == ConnectionState.BACKOFF:
                         self._handle_backoff()
                     elif state == ConnectionState.RECONNECT:
@@ -257,6 +260,12 @@ class ManagedReceiverDriver:
             state = self.driver.state
             if not state.connected or not self.driver.initialization_complete:
                 raise RuntimeError("receiver became uninitialized during state refresh")
+            if self.driver.standby:
+                self._last_health_success = None
+                self._last_standby_probe = time.monotonic()
+                self.lifecycle.transition_to(ConnectionState.STANDBY)
+                ctx.success()
+                return
             if self.driver.initialization_epoch != epoch:
                 raise RuntimeError("receiver initialization changed during state refresh")
             self.driver.complete_initialization(epoch)
@@ -285,6 +294,11 @@ class ManagedReceiverDriver:
 
         state = self.driver.state
         epoch = self.driver.initialization_epoch
+        if state.connected and self.driver.standby:
+            self._last_health_success = None
+            self._last_standby_probe = time.monotonic()
+            self.lifecycle.transition_to(ConnectionState.STANDBY)
+            return
         if self._operational_epoch is not None and epoch != self._operational_epoch:
             self._operational_epoch = epoch
             self._last_health_success = None
@@ -321,6 +335,13 @@ class ManagedReceiverDriver:
                 return
 
             state = self.driver.state
+            if state.connected and self.driver.standby:
+                self._last_health_success = None
+                self._last_standby_probe = time.monotonic()
+                self.lifecycle.transition_to(ConnectionState.STANDBY)
+                return
+            if self.driver.initialization_epoch != epoch:
+                return
             if not state.connected or not state.ready:
                 self._fail_health_check(RuntimeError(
                     "receiver did not remain ready after health check"
@@ -336,6 +357,30 @@ class ManagedReceiverDriver:
             0.1,
         )
         time.sleep(max(remaining, 0.0))
+
+    def _handle_standby(self) -> None:
+        """Keep wake controls usable without claiming silent hardware is healthy."""
+        if self.lifecycle.should_stop():
+            return
+        if not self.driver.state.connected or not self.transport.is_open:
+            self._fail_health_check(RuntimeError("serial connection lost in standby"))
+            return
+        if not self.driver.standby:
+            self.lifecycle.transition_to(ConnectionState.QUERY_STATE)
+            return
+        now = time.monotonic()
+        if (
+            self._last_standby_probe is None
+            or now - self._last_standby_probe >= self.health_check_config.interval
+        ):
+            try:
+                self.driver.health_check(self.health_check_config.timeout)
+            except Exception as error:
+                self._fail_health_check(error)
+                return
+            self._last_standby_probe = time.monotonic()
+            return
+        time.sleep(0.1)
 
     def _fail_health_check(self, error: Exception) -> None:
         self._last_health_success = None

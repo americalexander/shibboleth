@@ -11,6 +11,8 @@ from shibboleth.mqtt import MQTTAdapter, MQTTConfig
 
 
 class FakeDriver:
+    standby = False
+
     def __init__(self, connected=True, ready=True):
         zone_caps = SimpleNamespace(power=True, mute=True, volume=True, source=True)
         source_caps = SimpleNamespace(power=True, mute=False, volume=True, channel=True)

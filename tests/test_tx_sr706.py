@@ -287,3 +287,98 @@ def test_query_all_refreshes_every_applicable_family(driver):
         "SLP", "SWL", "CTL", "DIF", "DIM", "SLA", "RES", "LTN", "RAS",
         "XCN", "XAT", "XTI", "XCH", "XCT",
     }
+
+
+def test_both_zones_off_enter_standby_without_fabricating_fresh_state(driver):
+    driver._set_connected(True)
+    driver.apply_message(ISCPMessage("MVL", "32"))
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    assert not driver.standby
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+
+    assert driver.standby
+    assert driver.state.connected and not driver.state.ready
+    assert driver.state.zones["main"].volume == 50
+    driver.protocol.transact.side_effect = ProtocolTimeout("sleeping")
+    driver.health_check(0.2)
+    assert driver.protocol.transact.call_count == 2
+    assert driver.standby and not driver.state.ready
+
+
+def test_startup_silence_keeps_wake_path_without_assuming_power_off(driver):
+    driver.start()
+    driver.protocol.transact.side_effect = ProtocolTimeout("sleeping")
+
+    driver.query_all()
+
+    assert driver.standby
+    assert driver.state.connected and not driver.state.ready
+    assert all(zone.power == PowerState.UNKNOWN for zone in driver.state.zones.values())
+    assert [call.args for call in driver.protocol.transact.call_args_list] == [
+        ("PWR", "QSTN"), ("ZPW", "QSTN"),
+    ]
+    driver.protocol.send.assert_not_called()
+
+
+def test_active_receiver_silence_is_not_treated_as_standby(driver):
+    driver.apply_message(ISCPMessage("PWR", "01"))
+    driver.protocol.transact.side_effect = ProtocolTimeout("unresponsive")
+    with pytest.raises(ProtocolTimeout):
+        driver.health_check(0.2)
+    with pytest.raises(ProtocolTimeout):
+        driver.query_all()
+    assert not driver.standby
+
+
+def test_zone2_only_health_check_queries_zone2(driver):
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "01"))
+    driver.protocol.transact.return_value = ISCPMessage("ZPW", "01")
+
+    driver.health_check(0.2)
+
+    driver.protocol.transact.assert_called_once_with(
+        "ZPW", "QSTN", timeout=0.2, total_timeout=0.2,
+    )
+
+
+def test_refresh_does_not_query_inactive_zone_controls(driver):
+    driver.apply_message(ISCPMessage("SLI", "31"))
+
+    def reply(command, parameter):
+        return ISCPMessage(command, {"PWR": "00", "ZPW": "01"}.get(command, "N/A"))
+
+    driver.protocol.transact.side_effect = reply
+    driver.query_all()
+    commands = {call.args[0] for call in driver.protocol.transact.call_args_list}
+    assert commands == {"PWR", "ZPW", "ZMT", "ZVL", "SLZ", "TUZ", "PRZ"}
+
+
+def test_source_wake_and_power_readback_start_only_one_refresh_epoch(driver):
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    epoch = driver.initialization_epoch
+
+    driver.apply_message(ISCPMessage("SLZ", "23"))
+
+    assert not driver.standby
+    assert driver.state.connected and not driver.state.ready
+    assert driver.state.zones["zone2"].power == PowerState.OFF
+    driver.apply_message(ISCPMessage("ZPW", "01"))
+    assert driver.initialization_epoch == epoch + 1
+    driver.complete_initialization(epoch + 1)
+    assert driver.state.ready
+
+
+def test_standby_probe_detects_remote_zone2_wake(driver):
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    driver.protocol.transact.side_effect = [
+        ProtocolTimeout("main silent"), ISCPMessage("ZPW", "01"),
+    ]
+
+    driver.health_check(0.2)
+
+    assert not driver.standby
+    assert driver.state.zones["zone2"].power == PowerState.ON
+    assert not driver.state.ready

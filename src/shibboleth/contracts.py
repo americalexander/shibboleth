@@ -62,6 +62,14 @@ class ReceiverDriver(ABC):
         """Whether the current protocol epoch can be queried for state."""
         raise NotImplementedError
 
+    @property
+    def standby(self) -> bool:
+        """Whether queries may be silent while power/input commands remain usable.
+
+        This is not a successful health check or confirmation of cached state.
+        """
+        return False
+
     @abstractmethod
     def start(self) -> None:
         """Open the protocol and begin receiving asynchronous events."""
@@ -123,7 +131,10 @@ class ReceiverDriver(ABC):
 
     @abstractmethod
     def health_check(self, timeout: float) -> None:
-        """Perform one bounded protocol query and raise if the device is silent."""
+        """Perform a bounded probe; raise on silence unless standby permits it.
+
+        A return while standby remains true does not confirm device health.
+        """
         raise NotImplementedError
 
     @abstractmethod

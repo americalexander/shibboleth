@@ -98,6 +98,8 @@ class TXSR706Driver(BaseReceiverDriver):
         response_timeout: float = ISCPProtocol.RESPONSE_TIMEOUT,
     ) -> None:
         super().__init__(TX_SR706_CAPABILITIES, event_sink)
+        self._standby = False
+        self._wake_refresh_pending = False
         self.protocol = ISCPProtocol(
             transport, event_sink=self._handle_protocol_message, error_sink=self._link_failed,
             response_timeout=response_timeout,
@@ -107,9 +109,28 @@ class TXSR706Driver(BaseReceiverDriver):
         logger.debug("ISCP connection invalidated: %s", error)
         self._invalidate_state()
 
+    @property
+    def standby(self) -> bool:
+        with self._lock:
+            return self._standby
+
+    def _enter_standby(self) -> None:
+        with self._lock:
+            self._standby = True
+        self._set_connected(True, False)
+        logger.info("TX-SR706 awaiting wake; cached values are last-known, not fresh")
+
     def start(self) -> None:
+        with self._lock:
+            self._standby = False
+            self._wake_refresh_pending = False
         self.protocol.start()
         self._set_connected(True, False)
+
+    def complete_initialization(self, epoch: int) -> None:
+        with self._lock:
+            super().complete_initialization(epoch)
+            self._wake_refresh_pending = False
 
     def stop(self) -> None:
         try:
@@ -388,9 +409,29 @@ class TXSR706Driver(BaseReceiverDriver):
         return message
 
     def health_check(self, timeout: float) -> None:
-        """Confirm the receiver responds to a bounded Main power query."""
+        """Probe an active zone, or passively check both zones in standby."""
+        state = self.state
+        if self.standby:
+            for zone in state.zones:
+                try:
+                    message = self.protocol.transact(
+                        self._zone_command(zone, "power"), "QSTN",
+                        timeout=timeout / 2, total_timeout=timeout / 2,
+                    )
+                except ProtocolTimeout:
+                    logger.debug("TX-SR706 standby power probe silent zone=%s", zone)
+                    continue
+                self.apply_message(message)
+                if not self.standby:
+                    break
+            return
+        zone = next(
+            (zone for zone, status in state.zones.items() if status.power == PowerState.ON),
+            "main",
+        )
         message = self.protocol.transact(
-            "PWR", "QSTN", timeout=timeout, total_timeout=timeout,
+            self._zone_command(zone, "power"), "QSTN",
+            timeout=timeout, total_timeout=timeout,
         )
         self.apply_message(message)
 
@@ -460,12 +501,35 @@ class TXSR706Driver(BaseReceiverDriver):
         return self.query("XCT", "main")
 
     def query_all(self) -> None:
+        power_errors: list[ProtocolTimeout] = []
+        for zone in _ZONE_COMMANDS:
+            try:
+                self.query_power(zone)
+            except ProtocolTimeout as error:
+                power_errors.append(error)
+                logger.debug("TX-SR706 refresh power probe silent zone=%s", zone)
+        state = self.state
+        if all(status.power != PowerState.ON for status in state.zones.values()):
+            if power_errors or all(
+                status.power == PowerState.OFF for status in state.zones.values()
+            ):
+                self._enter_standby()
+                return
+        if power_errors:
+            raise power_errors[0]
         for zone, commands in _ZONE_COMMANDS.items():
-            for command in commands.values():
-                self.query(command, zone)
-        for command in ("SLP", "SWL", "CTL", "DIF", "DIM", "SLA", "RES", "LTN", "RAS"):
-            self.query(command, "main")
-        if self.state.zones["main"].source == "31":
+            if state.zones[zone].power == PowerState.OFF:
+                continue
+            for field, command in commands.items():
+                if field != "power":
+                    self.query(command, zone)
+        if state.zones["main"].power != PowerState.OFF:
+            for command in ("SLP", "SWL", "CTL", "DIF", "DIM", "SLA", "RES", "LTN", "RAS"):
+                self.query(command, "main")
+        if (
+            state.zones["main"].power != PowerState.OFF
+            and self.state.zones["main"].source == "31"
+        ):
             for command in ("XCN", "XAT", "XTI", "XCH", "XCT"):
                 self.query(command, "main")
 
@@ -527,12 +591,19 @@ class TXSR706Driver(BaseReceiverDriver):
         except (ValueError, KeyError) as exc:
             raise ProtocolMessageError(f"invalid {command} status: {parameter!r}") from exc
 
-        if (
+        waking = self.standby and (
+            (field == "power" and value == PowerState.ON)
+            or (field == "source" and parameter != "7F")
+        )
+        if waking or (
             field == "power"
             and value == PowerState.ON
             and self.state.zones[zone].power == PowerState.OFF
+            and not self._wake_refresh_pending
         ):
             with self._lock:
+                self._standby = False
+                self._wake_refresh_pending = True
                 self._initialization_epoch += 1
                 epoch = self._initialization_epoch
             self._set_connected(True, False)
@@ -541,6 +612,10 @@ class TXSR706Driver(BaseReceiverDriver):
         if field is not None:
             changed = getattr(self.state.zones[zone], field) != value
             self._set_zone_field(zone, field, value)
+            if field == "power" and value == PowerState.OFF and all(
+                status.power == PowerState.OFF for status in self.state.zones.values()
+            ):
+                self._enter_standby()
         else:
             key = _EXTRA_COMMANDS.get(command, {"LTN": "late_night", "RAS": "re_eq"}.get(command))
             if key is None:

@@ -22,13 +22,13 @@ mqtt:
         manufacturer: Onkyo
         model: TX-SR706
       availability_mode: all
-      availability: &onkyo_availability
+      availability: &onkyo_wake_availability
         - topic: home/onkyo/availability
           payload_available: "online"
           payload_not_available: "offline"
         - topic: home/onkyo/connection
           value_template: >-
-            {{ 'online' if value == 'operational' else 'offline' }}
+            {{ 'online' if value in ['operational', 'standby'] else 'offline' }}
           payload_available: "online"
           payload_not_available: "offline"
 
@@ -46,7 +46,15 @@ mqtt:
       retain: false
       device: *onkyo_device
       availability_mode: all
-      availability: *onkyo_availability
+      availability: &onkyo_availability
+        - topic: home/onkyo/availability
+          payload_available: "online"
+          payload_not_available: "offline"
+        - topic: home/onkyo/connection
+          value_template: >-
+            {{ 'online' if value == 'operational' else 'offline' }}
+          payload_available: "online"
+          payload_not_available: "offline"
 
   - number:
       name: "Main volume"
@@ -130,7 +138,7 @@ mqtt:
       retain: false
       device: *onkyo_device
       availability_mode: all
-      availability: *onkyo_availability
+      availability: *onkyo_wake_availability
 
   - switch:
       name: "Zone 2 power"
@@ -144,7 +152,7 @@ mqtt:
       retain: false
       device: *onkyo_device
       availability_mode: all
-      availability: *onkyo_availability
+      availability: *onkyo_wake_availability
 
   - switch:
       name: "Zone 2 mute"
@@ -231,7 +239,7 @@ mqtt:
       retain: false
       device: *onkyo_device
       availability_mode: all
-      availability: *onkyo_availability
+      availability: *onkyo_wake_availability
 
   # Select FM or AM first. FM 100.55 MHz = 10055; AM 530 kHz = 00530.
   - text:

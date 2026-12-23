@@ -161,8 +161,12 @@ mosquitto_sub -h mqtt.local -v -t 'home/onkyo/#'
 | `<base>/errors` | JSON errors for rejected commands |
 
 Only `<base>/connection = operational` means the state topics are current and
-device-confirmed. Any other value, such as `waiting_ready` or `backoff`, means
+device-confirmed. Any other value, such as `standby`, `waiting_ready`, or `backoff`, means
 they are last-known values.
+
+The TX-SR706 stops answering queries after both zones turn off. In `standby`,
+power and input commands remain available to wake either zone; a confirmed wake
+triggers a fresh state query. The daemon never powers on the receiver to test it.
 
 ### Send commands
 
@@ -216,7 +220,8 @@ IDs used by the media players. Existing registered entities keep their old IDs:
 rename them in Home Assistant to match the package, or update the media-player
 references. Check configuration and restart Home Assistant.
 
-- Both zones require broker availability and `connection=operational`.
+- Both zones require broker availability. Power and input controls also work
+  with `connection=standby`; other controls require `connection=operational`.
 - Controls wait for observed state and never retain command messages.
 - Media-player volume uses 0..1; MQTT volume controls use 0..100. The package
   converts the absolute level in both directions. Volume up/down are separate

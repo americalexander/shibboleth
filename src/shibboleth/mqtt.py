@@ -290,7 +290,10 @@ class MQTTAdapter:
 
         snapshot = getattr(self.driver, "snapshot_state", None)
         state = snapshot() if snapshot is not None else deepcopy(self.driver.state)
-        if not (state.connected and state.ready):
+        standby_control = (
+            self.driver.standby and kind == "zone" and field in {"power", "source"}
+        )
+        if not (state.connected and (state.ready or standby_control)):
             raise CommandError("receiver is not connected")
 
         parser, method = table[field]

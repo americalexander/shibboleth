@@ -96,7 +96,7 @@ class ReceiverState:
     Connection and readiness semantics:
     - connected=False: serial connection is lost; zone/source state values
       are "last known" and should not be treated as confirmed.
-    - ready=False: device is not yet initialized or is offline; zone/source
+    - ready=False: device is not yet initialized, is in standby, or is offline; zone/source
       state values are "last known".
     - Both connected=True and ready=True: zone/source values are current
       device-confirmed state.

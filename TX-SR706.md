@@ -52,6 +52,29 @@ and trigger connection invalidation through the protocol error path.
 
 ## Zone controls
 
+### Standby and wake
+
+Hardware testing shows that after both zones have been off for a few seconds,
+the receiver stops answering power queries. It still accepts power and input
+selection (`PWR`, `ZPW`, `SLI`, `SLZ`); power-on and input selection can wake the
+corresponding zone.
+
+The driver enters `standby` when both zones report off. It keeps the serial
+reader and MQTT power/input controls available, but sets `ready=False`:
+cached volume, input, and other values are last-known, not freshly confirmed.
+It periodically probes both zones within the health-check timeout to detect
+remote/front-panel wake, without sending any command that would power a zone on.
+An observed wake starts an initialization epoch and refreshes state before
+returning to `operational`. Off-zone controls are not queried during refresh;
+when only Zone 2 is on, health checks use `ZPW QSTN`.
+
+If initial power queries are silent and neither zone is known to be on, startup
+also waits in `standby` so MQTT can wake the receiver. This is a possible-standby
+condition, **not proof that the receiver is present or off**: power stays unknown
+or last-known until a response arrives. Silent standby cannot distinguish an
+unpowered receiver from one awaiting wake. USB/serial I/O failures still trigger
+normal recovery; silence while a zone is known to be on remains a health failure.
+
 All methods in this table support both zones. Queries take only `zone`,
 except for the optional timeout on `query_power`.
 

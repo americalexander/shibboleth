@@ -250,6 +250,8 @@ def test_receiver_silence_recovers_while_serial_transport_stays_available():
             self.opened = False
 
     class IntermittentReceiver:
+        standby = False
+
         def __init__(self, transport):
             self.transport = transport
             self.state = SimpleNamespace(connected=False, ready=False)
@@ -311,6 +313,7 @@ def test_receiver_silence_recovers_while_serial_transport_stays_available():
 
 def test_inactivity_deadline_invalidates_last_known_state():
     driver = MagicMock()
+    driver.standby = False
     driver.state = SimpleNamespace(connected=True, ready=True)
     managed = ManagedReceiverDriver(
         driver,
@@ -329,9 +332,87 @@ def test_inactivity_deadline_invalidates_last_known_state():
     driver.health_check.assert_not_called()
 
 
+def test_onkyo_standby_survives_inactivity_then_refreshes_after_source_wake():
+    from shibboleth.protocol.iscp import ISCPMessage
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    driver = TXSR706Driver(MagicMock())
+    driver.protocol = MagicMock()
+    driver._set_connected(True)
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    managed = ManagedReceiverDriver(driver, MagicMock())
+    managed.lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    managed._last_health_success = time.monotonic() - 1000
+
+    managed._handle_operational()
+
+    assert managed.lifecycle.state == ConnectionState.STANDBY
+    assert managed._last_health_success is None
+    driver.protocol.transact.assert_not_called()
+    driver.apply_message(ISCPMessage("SLI", "23"))
+    managed._handle_standby()
+    assert managed.lifecycle.state == ConnectionState.QUERY_STATE
+    driver.protocol.transact.side_effect = lambda command, parameter: ISCPMessage(
+        command, {"PWR": "01", "ZPW": "00", "SLI": "23"}.get(command, "N/A"),
+    )
+    managed._handle_query_state()
+    assert managed.lifecycle.state == ConnectionState.OPERATIONAL
+    assert driver.state.ready
+
+
+def test_onkyo_startup_in_standby_does_not_complete_initialization():
+    from shibboleth.protocol.base import ProtocolTimeout
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    driver = TXSR706Driver(MagicMock())
+    driver.protocol = MagicMock()
+    driver.start()
+    driver.protocol.transact.side_effect = ProtocolTimeout("sleeping")
+    managed = ManagedReceiverDriver(driver, MagicMock())
+    managed.lifecycle.transition_to(ConnectionState.QUERY_STATE)
+
+    managed._handle_query_state()
+
+    assert managed.lifecycle.state == ConnectionState.STANDBY
+    assert not driver.state.ready
+    managed._last_standby_probe = time.monotonic() - 1000
+    managed._handle_standby()
+    assert managed.lifecycle.state == ConnectionState.STANDBY
+    assert managed._last_health_success is None
+    assert not driver.state.ready
+    managed.transport.is_open = False
+    managed._handle_standby()
+    assert managed.lifecycle.state == ConnectionState.BACKOFF
+    assert not driver.state.connected
+
+
+def test_health_response_turning_off_last_zone_enters_standby_not_backoff():
+    from shibboleth.protocol.iscp import ISCPMessage
+    from shibboleth.receiver.tx_sr706 import TXSR706Driver
+
+    driver = TXSR706Driver(MagicMock())
+    driver.apply_message(ISCPMessage("PWR", "01"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    driver._set_connected(True)
+    driver.protocol = MagicMock()
+    driver.protocol.transact.return_value = ISCPMessage("PWR", "00")
+    managed = ManagedReceiverDriver(driver, MagicMock())
+    managed.lifecycle.transition_to(ConnectionState.OPERATIONAL)
+    managed._last_health_success = time.monotonic() - 31
+
+    managed._handle_operational()
+
+    assert managed.lifecycle.state == ConnectionState.STANDBY
+    assert driver.state.connected and not driver.state.ready
+    assert managed._last_health_success is None
+
+
 @pytest.mark.parametrize("ready_on_epoch_change", [False, True])
 def test_initialization_epoch_refreshes_state_after_reset_or_wake(ready_on_epoch_change):
     class EpochReceiver:
+        standby = False
+
         def __init__(self):
             self.initialization_epoch = 4
             self.state = SimpleNamespace(connected=True, ready=True)

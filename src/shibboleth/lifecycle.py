@@ -50,6 +50,7 @@ class ConnectionState(str, Enum):
     WAITING_READY = "waiting_ready"
     QUERY_STATE = "query_state"
     OPERATIONAL = "operational"
+    STANDBY = "standby"
     BACKOFF = "backoff"
     RECONNECT = "reconnect"
 
@@ -103,7 +104,10 @@ class ConnectionLifecycle:
       RECONNECT (wait exponential backoff)
         └→ OPENING_SERIAL (retry)
 
-    When OPERATIONAL, any protocol error (read timeout, write failure) triggers:
+    A driver that supports silent standby may enter STANDBY while retaining
+    wake controls, then return to QUERY_STATE on an observed wake.
+
+    When OPERATIONAL, a health-check failure or serial I/O error triggers:
       OPERATIONAL → BACKOFF → RECONNECT → OPENING_SERIAL → ...
 
     Consumers can:

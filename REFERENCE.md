@@ -83,6 +83,7 @@ DISCONNECTED -> OPENING_SERIAL -> PROTOCOL_INIT -> WAITING_READY
 
 failure in any phase -> BACKOFF -> RECONNECT -> OPENING_SERIAL
 reset/wake while OPERATIONAL -> WAITING_READY or QUERY_STATE
+TX-SR706 both zones off (or silent startup) -> STANDBY -> QUERY_STATE on wake
 ```
 
 The default reconnect delays are 1, 2, 4, 8, 16, 32, then 60 seconds for
@@ -108,14 +109,25 @@ until the lifecycle manager refreshes state for that same epoch.
 | `WAITING_READY` | Wait for device readiness (e.g., SSP PutModuleReady) |
 | `QUERY_STATE` | Refresh device state for the current initialization epoch |
 | `OPERATIONAL` | Device is healthy; monitor for connection loss |
+| `STANDBY` | TX-SR706 awaiting wake; power/input commands available, cached values not fresh |
 | `BACKOFF` | Wait before reconnection attempt |
 | `RECONNECT` | Close old connection and retry |
 
 While operational, the manager periodically sends a bounded protocol query
-(`PWR` for TX-SR706, power status for SR-H1000). A timeout or expired
+(`PWR` or `ZPW` for an active TX-SR706 zone, power status for SR-H1000). A timeout or expired
 inactivity window invalidates connection/readiness immediately, preserves the
 last-known values, and enters the normal reconnect backoff. This detects a
 silent receiver even when the USB serial port remains open.
+
+The TX-SR706 is an exception when both zones report off: queries become silent
+in deep standby. The manager keeps the port open in `standby`, with
+`connected=True`, `ready=False`, and only power/input MQTT commands enabled.
+Periodic, bounded power probes detect a remote wake; silence is not counted as
+a successful health check, and the normal freshness deadline does not cause a
+reconnect loop in this state. Startup with silent power queries and no known-on
+zone also waits here without inferring power state or receiver presence.
+A confirmed wake triggers a refresh; serial I/O errors still trigger recovery.
+See [TX-SR706 standby behavior](TX-SR706.md#standby-and-wake).
 
 Health checks default to a 30-second interval, a 2-second response timeout,
 and a 120-second maximum freshness age. Configure them under
@@ -127,7 +139,8 @@ and a 120-second maximum freshness age. Configure them under
 |---------|-----------|----------|
 | USB serial device disappears | Reader or write I/O error | Invalidate state, back off, reopen the port |
 | USB adapter is briefly unavailable | Open fails in `OPENING_SERIAL` | Back off until the port can be opened |
-| Receiver is silent while the port stays open | Health-check timeout or inactivity window | Invalidate state, back off, reconnect |
+| Active receiver is silent while the port stays open | Health-check timeout or inactivity window | Invalidate state, back off, reconnect |
+| TX-SR706 both zones off, or silent startup with no known-on zone | Power status or initial query timeout | Wait in `standby`; allow power/input commands without claiming fresh state |
 | Receiver resets or wakes | New initialization epoch | Wait for readiness if needed, then refresh state |
 
 The daemon does not need a process restart for these failures. Unexpected

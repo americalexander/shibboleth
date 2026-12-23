@@ -134,6 +134,61 @@ def test_mqtt_command_round_trip_updates_the_single_application_state(applicatio
 
 
 @pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+@pytest.mark.parametrize("zone,field,payload,command,status", [
+    ("main", "power", "on", "PWR", "01"),
+    ("zone2", "power", "on", "ZPW", "01"),
+    ("main", "source", "23", "SLI", "23"),
+    ("zone2", "source", "23", "SLZ", "23"),
+])
+def test_mqtt_can_wake_either_onkyo_zone_from_standby(
+    application, zone, field, payload, command, status,
+):
+    from types import SimpleNamespace
+
+    driver = application.driver
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    driver.protocol.transact = MagicMock(return_value=ISCPMessage(command, status))
+
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic=f"receiver/{zone}/{field}/set", payload=payload.encode(), retain=False,
+    ))
+
+    driver.protocol.transact.assert_called_once_with(
+        command, status, expected_parameter=status,
+    )
+    assert not driver.standby
+    assert not driver.state.ready
+    assert not any(
+        call.args[0] == "receiver/errors"
+        for call in application.mqtt.client.publish.call_args_list
+    )
+
+
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
+@pytest.mark.parametrize("field,payload,retained,disconnect", [
+    ("volume", "50", False, False),
+    ("power", "on", True, False),
+    ("source", "23", False, True),
+])
+def test_onkyo_standby_does_not_bypass_other_command_guards(
+    application, field, payload, retained, disconnect,
+):
+    from types import SimpleNamespace
+
+    driver = application.driver
+    driver.apply_message(ISCPMessage("PWR", "00"))
+    driver.apply_message(ISCPMessage("ZPW", "00"))
+    if disconnect:
+        driver.invalidate_state()
+    driver.protocol.transact = MagicMock()
+    application.mqtt._on_message(None, None, SimpleNamespace(
+        topic=f"receiver/main/{field}/set", payload=payload.encode(), retain=retained,
+    ))
+    driver.protocol.transact.assert_not_called()
+
+
+@pytest.mark.parametrize("application", ["tx_sr706"], indirect=True)
 @pytest.mark.parametrize("zone,field,payload,command,status,expected", [
     ("main", "tuner_frequency", "10055", "TUN", "10055", "10055"),
     ("zone2", "tuner_frequency", "00530", "TUZ", "00530", "00530"),
